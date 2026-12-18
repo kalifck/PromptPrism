@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     PromptPrism 1-Command Installer for Windows PowerShell (5.1+ and 7+).
     Works both from a local clone AND remotely via:
@@ -34,7 +34,7 @@ if ($PSScriptRoot) {
 }
 
 if (-not ($Antigravity -or $Claude -or $OpenCode -or $OpenCodeGlobal -or $Cursor -or $All -or $InitDna)) {
-    Write-Host "PromptPrism Installer — select one or more flags:" -ForegroundColor Cyan
+    Write-Host "PromptPrism Installer - select one or more flags:" -ForegroundColor Cyan
     Write-Host "  -All              Install Antigravity + Claude Code + OpenCode into -Target"
     Write-Host "  -Antigravity      Install .agents/plugins/prompt-prism/ into -Target"
     Write-Host "  -Claude           Install .claude/agents/prompt-prism.md into -Target"
