@@ -1,0 +1,18 @@
+---
+description: "PromptPrism — Codebase-Grounded Pre-Code Reality Compiler for multi-file, cross-layer, or ambiguous tasks."
+alwaysApply: false
+---
+
+# PromptPrism Pre-Code Pass (Cursor / Codex / Generic Harness)
+
+Before writing code on any **3+ file, cross-layer, visual, or ambiguous task** (skip this pass on routine 1–2 file fixes!):
+
+1. **Ground First (Read-Only):** Read `.agents/founder_dna.md` (if present) + the exact target files in play. Never guess file paths, API keys, or module boundaries.
+2. **Run the 10× Leap Check:** Before implementing an incremental compromise, verify whether a cleaner representation, precomputation, or architectural split eliminates the speed/quality trade-off completely.
+3. **Run the Top-4 Bug Pre-Flight:** Explicitly check:
+   - (a) Init / import load order & circular/TDZ dependencies
+   - (b) Fallback-priority clobbering (generic defaults overriding live state)
+   - (c) Cross-layer API/schema key & index drift
+   - (d) Test fixture side-effects, line-ending mismatches, and shell-quoting traps
+4. **Lock a Compact `<PRISM_DIRECTIVE>` (`<= 600` tokens):** List disjoint file scopes, exact wire contracts, 1 concrete visual assertion (for UI/visual work), and exact PASS/FAIL verification commands before editing a single file.
+5. **No Rule Snowballing:** Keep `.agents/founder_dna.md` strictly curated (`<= 15` lines); never auto-append one-off preferences.
