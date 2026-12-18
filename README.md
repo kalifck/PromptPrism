@@ -57,15 +57,21 @@ flowchart LR
 
 ---
 
-## Real Example: "Yo, Cook Me a Full Meal" (Before vs. After)
+## Real Example: "Yo, Cook Me a Full Meal"
 
-<details open>
-<summary><strong>See how PromptPrism refracts one messy human prompt against a real app (<a href="examples/demo-dashboard/"><code>examples/demo-dashboard/</code></a>)</strong></summary>
+You **never** have to write long, technical prompts. You type **1 casual sentence** — PromptPrism silently inspects your repo behind the scenes and hands your coding agents a bug-proof blueprint.
 
-#### Raw Human Prompt (1 chaotic sentence)
-> *"yo cook me a full meal on this dashboard — add real dark mode, instant search, crisp PDF export, and fix the crazy lag when scrolling 5,000 items"*
+### 1. What YOU Type *(1 casual sentence)*
+> **"yo cook me a full meal on this dashboard — add real dark mode, instant search, crisp PDF export, and fix the crazy lag when scrolling 5,000 items"**
 
-#### Refracted by PromptPrism (Grounded in the live files in ~15 seconds)
+### 2. What Ships on Attempt 1 *(Zero retries, zero bloat)*
+- **Instant 60 FPS scroll & typing** across all `5,000` rows (virtualized visible window of ~30 DOM rows instead of 5,000).
+- **Real dark mode with zero white flash** on page reload (every hardcoded light color fixed + pre-paint theme loader).
+- **Crisp Print-to-PDF export** using browser-native `@media print` CSS (`0 KB` of extra npm packages).
+
+<details>
+<summary><strong>🔮 Peek Under the Hood: What PromptPrism silently sent to your coding agents (~15 sec, auto-generated — you don't write this!)</strong></summary>
+
 ```text
 [TO ORCHESTRATOR — PROMPTPRISM]:
 - Verdict: TWEAK — Live repo audit caught 3 bugs before writing a single line:
