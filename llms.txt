@@ -20,6 +20,7 @@
 ## Core Files
 - [README](https://github.com/kalifck/PromptPrism/blob/main/README.md): Overview, 5-band spectrum, token math, and 30-second demo
 - [Protocol Spec](https://github.com/kalifck/PromptPrism/blob/main/docs/PROTOCOL.md): Two-layer architecture, 3-Gate router, warm single-instance persistence across harnesses
+- [Engineering Thesis](https://github.com/kalifck/PromptPrism/blob/main/docs/THESIS.md): Intent vs. Grounding, Context Window Quarantine, 4-tier ROI curve, asymmetric model routing, and when NOT to use PromptPrism
 - [Antigravity Plugin](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/prompt-prism.md): Native `.agents/plugins/prompt-prism/` subagent
 - [Claude Code Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/claude-code/prompt-prism.md): Read-only `.claude/agents/prompt-prism.md`
 - [OpenCode / T3 Code Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/opencode/prism.md): `@prism` read-only subagent

@@ -126,6 +126,14 @@ PromptPrism uses a **3-Gate Auto-Bypass Router** — it **rests on trivial edits
 - **Cold start (once per session):** `~5k–10k` tokens.
 - **Warm reuse (Turn 2+, delta-only):** `~2k–4k` tokens (an idle subagent costs **`0` tokens**).
 
+### Why It Works (The 4-Part Thesis)
+- **Intent vs. Grounding:** Humans own *intent & taste* (5 sec); a read-only frontier agent owns *live repo grounding* (15 sec). Even a senior dev can't audit 20k+ LOC at prompt-typing speed.
+- **Context Window Quarantine:** PromptPrism absorbs 100% of the messy *"grep 30 files until you find the trap"* exploration inside its own isolated context and returns only a `< 600`-token `<PRISM_DIRECTIVE>` — keeping your Orchestrator's context spotless so it jumps straight into surgical edits without re-billing 40k tokens of dead exploration noise on every turn.
+- **Diminishing-Returns Curve:** Biggest jump is **casual 1-line goals → grounded specs (5×–10×)**; structured specs still get **2×–3×** (zero manual grepping); hand-audited line-by-line specs hit diminishing returns.
+- **Asymmetric Model Routing & Plain English:** Put your smartest reasoning model strictly at the read-only gate (~25 lines out, zero invented token-compression syntax), and let faster/cheaper workers nail Attempt 1.
+
+Read the full engineering breakdown (including **When NOT to Use PromptPrism**) in [`docs/THESIS.md`](docs/THESIS.md).
+
 ---
 
 ## Two-Layer Design — And Why There Is NO Auto-Compounding "Memory Ledger"
@@ -212,7 +220,9 @@ PromptPrism/
 ├── templates/
 │   ├── founder_dna.example.md
 │   └── examples/             # SaaS Web & Hardware/CAD cartridges
-├── docs/PROTOCOL.md          # Complete v1.0 protocol & 3-Gate router
+├── docs/
+│   ├── PROTOCOL.md           # Complete v1.0 protocol & 3-Gate router
+│   └── THESIS.md             # Intent vs. Grounding, Context Quarantine & ROI curve
 ├── scripts/
 │   ├── install.ps1           # Windows PowerShell installer (local + zero-clone remote)
 │   └── install.sh            # macOS / Linux / WSL installer (local + zero-clone remote)
