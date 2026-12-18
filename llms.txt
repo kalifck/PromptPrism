@@ -1,0 +1,28 @@
+# PromptPrism
+
+> Strictly read-only, codebase-grounded reality compiler for AI coding agents (Google Antigravity, Claude Code, OpenCode / T3 Code, Cursor / Codex). Refracts a single casual human prompt through live repository files into disjoint file locks, verified wire contracts, Top-4 Bug Pre-Flight checks, a 10x Leap Check, and Mode 2b Visual Eyeball Sign-Off.
+
+## Key Facts
+- License: Apache-2.0 (see LICENSE and NOTICE)
+- Zero runtime dependencies (pure Markdown agent definitions + bash/PowerShell installers)
+- 3-Gate Auto-Bypass Router: skips trivial 1-2 file fixes (0 extra tokens); cuts total tokens by 40-65% on complex multi-file PRs by eliminating failed retries and exploratory worker reads
+- Deliberately rejects auto-compounding agent memory ledgers: uses a hand-curated `<= 15`-line `.agents/founder_dna.md` project cartridge
+
+## Zero-Clone 1-Line Install
+- macOS / Linux / WSL:
+  `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna`
+- Windows PowerShell (5.1+ / 7+):
+  `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -All -InitDna`
+- Global OpenCode / T3 Code (`@prism` in every repo):
+  - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --opencode-global`
+  - Windows: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -OpenCodeGlobal`
+
+## Core Files
+- [README](https://github.com/kalifck/PromptPrism/blob/main/README.md): Overview, 5-band spectrum, token math, and 30-second demo
+- [Protocol Spec](https://github.com/kalifck/PromptPrism/blob/main/docs/PROTOCOL.md): Two-layer architecture, 3-Gate router, warm single-instance persistence across harnesses
+- [Antigravity Plugin](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/prompt-prism.md): Native `.agents/plugins/prompt-prism/` subagent
+- [Claude Code Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/claude-code/prompt-prism.md): Read-only `.claude/agents/prompt-prism.md`
+- [OpenCode / T3 Code Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/opencode/prism.md): `@prism` read-only subagent
+- [Cursor / Codex Rule](https://github.com/kalifck/PromptPrism/blob/main/agents/cursor-codex/prompt-prism.mdc): Portable pre-code refraction rule
+- [Founder DNA Template](https://github.com/kalifck/PromptPrism/blob/main/templates/founder_dna.example.md): Curated `<= 15`-line starter project cartridge
+- [30-Second Runnable Demo](https://github.com/kalifck/PromptPrism/blob/main/examples/demo-dashboard/README.md): Zero-setup 5,000-row dashboard with 3 planted real-world bugs to test PromptPrism live

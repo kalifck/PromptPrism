@@ -2,8 +2,22 @@
 set -euo pipefail
 
 # PromptPrism 1-Command Installer for macOS / Linux / WSL
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# Works both from a local clone AND remotely via:
+#   curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna
+
+PRISM_REF="${PRISM_REF:-main}"
+PRISM_RAW_BASE="https://raw.githubusercontent.com/kalifck/PromptPrism/${PRISM_REF}"
+
+LOCAL_MODE=0
+REPO_ROOT=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  CANDIDATE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  if [[ -f "${CANDIDATE_ROOT}/agents/opencode/prism.md" ]]; then
+    LOCAL_MODE=1
+    REPO_ROOT="$CANDIDATE_ROOT"
+  fi
+fi
 
 TARGET="."
 DO_AGY=0
@@ -51,8 +65,8 @@ fi
 mkdir -p "$TARGET"
 DEST_ROOT="$(cd "$TARGET" && pwd)"
 
-copy_file() {
-  local src="${REPO_ROOT}/$1"
+install_file() {
+  local rel="$1"
   local dst="$2"
   local no_overwrite="${3:-0}"
   if [[ "$no_overwrite" -eq 1 && -f "$dst" ]]; then
@@ -60,34 +74,38 @@ copy_file() {
     return
   fi
   mkdir -p "$(dirname "$dst")"
-  cp "$src" "$dst"
+  if [[ "$LOCAL_MODE" -eq 1 ]]; then
+    cp "${REPO_ROOT}/${rel}" "$dst"
+  else
+    curl -fsSL "${PRISM_RAW_BASE}/${rel}" -o "$dst"
+  fi
   echo "[OK]   Installed: $dst"
 }
 
 if [[ "$DO_AGY" -eq 1 ]]; then
-  copy_file "agents/antigravity/plugin.json" "${DEST_ROOT}/.agents/plugins/prompt-prism/plugin.json"
-  copy_file "agents/antigravity/agents/prompt-prism.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/agents/prompt-prism.md"
+  install_file "agents/antigravity/plugin.json" "${DEST_ROOT}/.agents/plugins/prompt-prism/plugin.json"
+  install_file "agents/antigravity/agents/prompt-prism.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/agents/prompt-prism.md"
 fi
 
 if [[ "$DO_CLAUDE" -eq 1 ]]; then
-  copy_file "agents/claude-code/prompt-prism.md" "${DEST_ROOT}/.claude/agents/prompt-prism.md"
+  install_file "agents/claude-code/prompt-prism.md" "${DEST_ROOT}/.claude/agents/prompt-prism.md"
 fi
 
 if [[ "$DO_OPENCODE" -eq 1 ]]; then
-  copy_file "agents/opencode/prism.md" "${DEST_ROOT}/.opencode/agents/prism.md"
+  install_file "agents/opencode/prism.md" "${DEST_ROOT}/.opencode/agents/prism.md"
 fi
 
 if [[ "$DO_OPENCODE_GLOBAL" -eq 1 ]]; then
-  copy_file "agents/opencode/prism.md" "${HOME}/.config/opencode/agents/prism.md"
+  install_file "agents/opencode/prism.md" "${HOME}/.config/opencode/agents/prism.md"
 fi
 
 if [[ "$DO_CURSOR" -eq 1 ]]; then
-  copy_file "agents/cursor-codex/prompt-prism.mdc" "${DEST_ROOT}/.cursor/rules/prompt-prism.mdc"
+  install_file "agents/cursor-codex/prompt-prism.mdc" "${DEST_ROOT}/.cursor/rules/prompt-prism.mdc"
 fi
 
 if [[ "$DO_INIT_DNA" -eq 1 ]]; then
-  copy_file "templates/founder_dna.example.md" "${DEST_ROOT}/.agents/founder_dna.md" 1
+  install_file "templates/founder_dna.example.md" "${DEST_ROOT}/.agents/founder_dna.md" 1
 fi
 
 echo ""
-echo "PromptPrism ready! Read docs/PROTOCOL.md for the 3-Gate Auto-Bypass workflow."
+echo "PromptPrism ready! See https://github.com/kalifck/PromptPrism/blob/main/docs/PROTOCOL.md"

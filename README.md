@@ -140,34 +140,36 @@ PromptPrism separates **portable intelligence** from **project taste**:
 
 ---
 
-## 60-Second Quickstart
+## 60-Second Quickstart (True 1-Line Zero-Clone Install)
 
-Clone once and install into **any** repository (or globally for OpenCode/T3 Code):
+Run **one command** inside any project directory — zero cloning, zero dependencies:
 
+### macOS / Linux / WSL
 ```bash
-git clone https://github.com/kalifck/PromptPrism.git
+# Install for Antigravity + Claude Code + OpenCode + starter founder_dna.md
+curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna
+
+# Or install @prism globally for OpenCode / T3 Code across EVERY project
+curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --opencode-global
 ```
 
 ### Windows (PowerShell 5.1+ / 7+)
 ```powershell
-# Install for Antigravity + Claude Code + OpenCode + starter founder_dna.md into your project
-.\PromptPrism\scripts\install.ps1 -Target C:\path\to\your-repo -All -InitDna
+# Install for Antigravity + Claude Code + OpenCode + starter founder_dna.md
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -All -InitDna
 
 # Or install @prism globally for OpenCode / T3 Code across EVERY project
-.\PromptPrism\scripts\install.ps1 -OpenCodeGlobal
-```
-
-### macOS / Linux / WSL
-```bash
-# Install for Antigravity + Claude Code + OpenCode + starter founder_dna.md into your project
-./PromptPrism/scripts/install.sh --target /path/to/your-repo --all --init-dna
-
-# Or install @prism globally for OpenCode / T3 Code across EVERY project
-./PromptPrism/scripts/install.sh --opencode-global
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -OpenCodeGlobal
 ```
 
 <details>
-<summary><strong>Individual harness flags & installed paths</strong></summary>
+<summary><strong>Offline / cloned install & individual harness flags</strong></summary>
+
+```bash
+git clone https://github.com/kalifck/PromptPrism.git
+./PromptPrism/scripts/install.sh --target /path/to/your-repo --all --init-dna
+# Windows: .\PromptPrism\scripts\install.ps1 -Target C:\path\to\your-repo -All -InitDna
+```
 
 | Harness | Flag (`install.sh` / `install.ps1`) | Installed Path |
 |---|---|---|
@@ -212,8 +214,9 @@ PromptPrism/
 │   └── examples/             # SaaS Web & Hardware/CAD cartridges
 ├── docs/PROTOCOL.md          # Complete v1.0 protocol & 3-Gate router
 ├── scripts/
-│   ├── install.ps1           # Windows PowerShell installer
-│   └── install.sh            # macOS / Linux / WSL installer
+│   ├── install.ps1           # Windows PowerShell installer (local + zero-clone remote)
+│   └── install.sh            # macOS / Linux / WSL installer (local + zero-clone remote)
+├── llms.txt                  # AI-agent discovery & self-install index
 ├── LICENSE                   # Apache License 2.0
 └── NOTICE                    # Attribution & brand notice
 ```
