@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PulseBoard — PromptPrism 30-Second Demo</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <strong>PulseBoard</strong>
+      <span id="rowCount" class="pill">0 items</span>
+    </div>
+    <div class="controls">
+      <input id="searchInput" type="search" placeholder="Search 5,000 expenses & tasks..." />
+      <button id="themeToggle" type="button">Toggle Dark Mode</button>
+      <button id="exportBtn" type="button">Export PDF</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="summary">
+      <div class="card"><span class="label">Total Rows</span><strong id="statTotal">0</strong></div>
+      <div class="card"><span class="label">Visible</span><strong id="statVisible">0</strong></div>
+      <div class="card"><span class="label">Total Amount</span><strong id="statSum">$0</strong></div>
+    </section>
+
+    <section class="table-wrap">
+      <div class="row row-head">
+        <span>#</span><span>Title</span><span>Category</span><span>Status</span><span>Amount</span>
+      </div>
+      <div id="listContainer" class="list-container"></div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

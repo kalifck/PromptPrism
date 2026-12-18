@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38bdf8?style=for-the-badge" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-38bdf8?style=for-the-badge" alt="Apache 2.0 License" /></a>
   <img src="https://img.shields.io/badge/Antigravity_%7C_Claude_Code_%7C_OpenCode_%7C_Cursor-10b981?style=for-the-badge" alt="Multi-Harness Compatible" />
   <img src="https://img.shields.io/badge/Strictly_Read--Only-f59e0b?style=for-the-badge" alt="Strictly Read-Only" />
   <img src="https://img.shields.io/badge/Zero_Dependencies-a78bfa?style=for-the-badge" alt="Zero Dependencies" />
@@ -57,35 +57,53 @@ flowchart LR
 
 ---
 
-## Real Example: Before vs. After
+## Real Example: "Yo, Cook Me a Full Meal" (Before vs. After)
 
 <details open>
-<summary><strong>Click to compare raw human prompt vs. refracted <code>&lt;PRISM_DIRECTIVE&gt;</code></strong></summary>
+<summary><strong>See how PromptPrism refracts one messy human prompt against a real app (<a href="examples/demo-dashboard/"><code>examples/demo-dashboard/</code></a>)</strong></summary>
 
-#### Raw Human Prompt (1 sentence)
-> *"the design preview looks completely different from the real viewer, fix it and make it stay fast"*
+#### Raw Human Prompt (1 chaotic sentence)
+> *"yo cook me a full meal on this dashboard — add real dark mode, instant search, crisp PDF export, and fix the crazy lag when scrolling 5,000 items"*
 
-#### Refracted by PromptPrism (Grounded in live repo in ~15 seconds)
+#### Refracted by PromptPrism (Grounded in the live files in ~15 seconds)
 ```text
 [TO ORCHESTRATOR — PROMPTPRISM]:
-- Verdict: PIVOT — Live code audit found 3 root causes: (1) preview skips 2D effect math & aliases
-  coarse rows into a checkerboard; (2) WebGL stage drops per-vertex aux scalars & clamps segments=84;
-  (3) Inspect handoff hardcodes default view mode, ignoring active effect metadata.
-- Sharpest Catch / Pushback: Top-4 Bug (b) — persisted metadata fallback overrides live studio state
-  if checked before designerState; reorder priority and never enable mipmaps on atan() polar textures.
-- 10× Leap Check: Skip heavy JSON vertex grids (1.5 MB). Pack a 256×192 RGBA8 GPU data texture
-  (0.5 ms NumPy, 196 KB) + 5-line fwidth-AA procedural shader -> 95% visual accuracy at 120 FPS.
+- Verdict: TWEAK — Live repo audit caught 3 bugs before writing a single line:
+  (1) `styles.css` defines `:root` tokens, but `.header`, `.row`, and `input` hardcode `#ffffff` /
+      `#111827`, so toggling a dark class leaves half the screen blinding white;
+  (2) `app.js:renderList()` runs `container.innerHTML += ...` inside a 5,000-row loop on every
+      keystroke (reparses the DOM 5,000× per keypress — that's the lag!);
+  (3) `localStorage.getItem('theme')` runs on `DOMContentLoaded` (white flash on dark reload), and
+      `#exportBtn` is an `alert()` stub.
+- Sharpest Catch / Pushback: Top-4 Bug (a) — load theme in an inline `<head>` script BEFORE
+  `styles.css` paints, and reset `scrollTop = 0` when search filters shrink the list.
+- 10× Leap Check: Skip installing a 10 MB PDF library or npm bundler. Use virtualized visible-window
+  rendering (~30 DOM nodes instead of 5,000) + browser-native `@media print` CSS (`window.print()`)
+  -> 60 FPS scroll, instant search, crisp PDF export, 0 KB of dependencies!
 
 <PRISM_DIRECTIVE target="ALL">
-- Disjoint Locks: W1 owns backend field evaluator + regression test; W2 owns WebGL stage + lens UI.
-- Wire Contract: Emit `field_texture: { width:256, height:192, rgba_b64, ranges }` + `recommended_lens`.
-- Visual Assertion (Mode 2b): Screenshot must show crisp smooth patterns across Design & Plate clones
-  with zero coarse checkerboard artifacts and zero HUD overlap.
+- Disjoint Locks: W1 owns `styles.css` + `index.html` (pre-paint theme script, full CSS tokens,
+  `@media print` sheet); W2 owns `app.js` (30-row virtualizer, debounced search, `window.print()`).
+- Wire Contract: Preserve exact DOM IDs `#searchInput`, `#themeToggle`, `#exportBtn`, `#listContainer`.
+- Visual Assertion (Mode 2b): Screenshot in Dark Mode must show crisp contrast on header, inputs,
+  and rows with zero white strips, smooth scroll on 5,000 rows, and clean print layout.
 - Workers MUST begin completion receipts with: `0. PRISM ACK: <confirmed each invariant>`
 </PRISM_DIRECTIVE>
 ```
 
 </details>
+
+---
+
+## Try It Live in 30 Seconds (Zero-Setup Demo Included!)
+
+Want to see PromptPrism catch real traps on your own machine **without touching your main repo**?
+This repo ships with [`examples/demo-dashboard/`](examples/demo-dashboard/) — a tiny zero-dependency 5,000-row dashboard (`index.html`, `styles.css`, `app.js`) with those exact 3 realistic bugs planted inside:
+
+1. Clone this repo and open `examples/demo-dashboard/index.html` in your browser (notice the typing lag, broken dark mode, and fake export button).
+2. Install PromptPrism (below) and drop this exact prompt into your AI coding agent:
+   > **"Run PromptPrism on `examples/demo-dashboard`: yo cook me a full meal — add real dark mode, instant search, crisp PDF export, and kill the scroll lag!"**
+3. Watch PromptPrism read the real files, spot all 3 traps, fire the `10× Leap Check`, and hand your builder a surgical blueprint that nails it on **Attempt 1**!
 
 ---
 
@@ -181,17 +199,22 @@ PromptPrism/
 │   ├── claude-code/          # Claude Code subagent
 │   ├── opencode/             # OpenCode / T3 Code @prism subagent
 │   └── cursor-codex/         # Cursor / Codex portable rule
+├── examples/
+│   └── demo-dashboard/       # 30-second zero-setup runnable demo sandbox
 ├── templates/
 │   ├── founder_dna.example.md
 │   └── examples/             # SaaS Web & Hardware/CAD cartridges
 ├── docs/PROTOCOL.md          # Complete v1.0 protocol & 3-Gate router
-└── scripts/
-    ├── install.ps1           # Windows PowerShell installer
-    └── install.sh            # macOS / Linux / WSL installer
+├── scripts/
+│   ├── install.ps1           # Windows PowerShell installer
+│   └── install.sh            # macOS / Linux / WSL installer
+├── LICENSE                   # Apache License 2.0
+└── NOTICE                    # Attribution & brand notice
 ```
 
 ---
 
-## License
+## License & Credits
 
-MIT © 2026 [kalifck](https://github.com/kalifck)
+Licensed under the **[Apache License 2.0](LICENSE)** © 2026 [kalifck](https://github.com/kalifck).
+Free for personal and commercial use with zero friction — derivatives must retain the attribution in [`NOTICE`](NOTICE) (and the **PromptPrism** name/brand remains protected under Section 6).
