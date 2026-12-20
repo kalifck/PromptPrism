@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "prism-telemetry": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/server.py",
+        "--workspace-root",
+        "${PLUGIN_ROOT}/../../.."
+      ]
+    }
+  }
+}

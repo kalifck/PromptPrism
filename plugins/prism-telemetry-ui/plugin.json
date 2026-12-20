@@ -1,0 +1,11 @@
+{
+  "name": "prism-telemetry-ui",
+  "displayName": "PromptPrism Telemetry UI",
+  "description": "Optional local MCP App dashboard for PromptPrism v2 Context ROI & Recall Telemetry (500k Hard vs. Effective Runway, Stdout Compression, AST Offload, Deep Recall Rate, and 1-Shot Recovery).",
+  "version": "2.0.0",
+  "suggestedPrompts": [
+    "Open the PromptPrism Telemetry dashboard in the side pane",
+    "Inspect 7-day Context ROI and 500k Window Runway across my workspace",
+    "Check Deep Recall Rate and 1-Shot Recovery episodes for recent test runs"
+  ]
+}
