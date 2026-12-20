@@ -1,0 +1,1201 @@
+#!/usr/bin/env python3
+"""PromptPrism v2 — Active AST Blast-Radius & Chokepoint Engine (stdlib only).
+
+Features:
+- Python 3.10+ stdlib `ast` scanner with `mtime_ns`/size cache in `.blackbox/graph_cache.json`.
+- Dirty-file resilience: gracefully falls back to regex scanning + prior cache on `SyntaxError`.
+- Fan-out archetype collapse: collapses > 8 uniform leaf modules in a directory to
+  `dir/* (<N> modules -> canary: <1 representative module>)`.
+- Dark-matter overlay: merges explicit cross-language / buffer / CLI edges from
+  `.agents/couplings.json` when present.
+- CLI modes:
+  * `--impact <symbol_or_file>`: < 35 lines of signatures, 1-hop AST callers, collapsed pools,
+    and matching couplings.json edges.
+  * `--lock-check <files_A...> -- <files_B...>`: detects direct overlaps, cross-edges, and
+    shared 1-hop dependency/fixture chokepoints with `WRITE: W1 | READ-ONLY: W2` locks.
+  * `--write-map`: writes `.agents/rules/module-map.md` (`trigger: model_decision`, < 12,000 bytes).
+"""
+
+from __future__ import annotations
+
+import ast
+from collections import defaultdict
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any
+
+CACHE_VERSION = 1
+FANOUT_COLLAPSE_THRESHOLD = 8  # Strictly > 8 (i.e. 9+ modules)
+MAX_IMPACT_LINES = 34
+MAX_MAP_BYTES = 11_800  # Strictly < 12,000 bytes (platform hard ceiling: 24,000)
+
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".blackbox",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+        "env",
+        "node_modules",
+        "dist",
+        "build",
+        ".tox",
+        ".eggs",
+        "site-packages",
+    }
+)
+
+RE_IMPORT = re.compile(r"^\s*import\s+([A-Za-z0-9_.,\s]+?)(?:\s+as\s+[A-Za-z0-9_]+)?\s*(?:#.*)?$")
+RE_FROM_IMPORT = re.compile(
+    r"^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\s+([A-Za-z0-9_.*,\s()]+?)(?:#.*)?$"
+)
+RE_CLASS = re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\))?\s*:")
+RE_DEF = re.compile(r"^([ \t]*)(async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+
+
+def _norm_rel(path_str: str, root: Path) -> str:
+    """Normalize a user-supplied or discovered path into a POSIX repo-relative string."""
+    cleaned = path_str.strip().replace("\\", "/")
+    p = Path(cleaned)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            return p.as_posix()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _module_names_for_file(rel_posix: str) -> list[str]:
+    """Return candidate dotted Python module names for a relative .py path."""
+    if not rel_posix.endswith(".py"):
+        return []
+    no_ext = rel_posix[:-3]
+    parts = no_ext.split("/")
+    names: list[str] = []
+    if parts[-1] == "__init__":
+        if len(parts) > 1:
+            names.append(".".join(parts[:-1]))
+    else:
+        names.append(".".join(parts))
+    # Support standard `src/<pkg>/...` layout in addition to root-relative path.
+    if len(parts) >= 2 and parts[0] == "src":
+        sub = parts[1:]
+        if sub[-1] == "__init__":
+            if len(sub) > 1:
+                names.append(".".join(sub[:-1]))
+        else:
+            names.append(".".join(sub))
+    return names
+
+
+def _format_args(args: ast.arguments) -> str:
+    """Render concise function parameter signature using stdlib ast.unparse."""
+    parts: list[str] = []
+    posonly = list(args.posonlyargs)
+    regular = list(args.args)
+    all_pos = posonly + regular
+    defaults = [None] * (len(all_pos) - len(args.defaults)) + list(args.defaults)
+
+    def fmt_arg(a: ast.arg, default: ast.expr | None = None) -> str:
+        text = a.arg
+        if a.annotation is not None:
+            try:
+                text += f": {ast.unparse(a.annotation)}"
+            except Exception:
+                pass
+        if default is not None:
+            try:
+                val = ast.unparse(default)
+                if len(val) > 24:
+                    val = "..."
+                text += f" = {val}"
+            except Exception:
+                text += " = ..."
+        return text
+
+    for idx, arg in enumerate(all_pos):
+        parts.append(fmt_arg(arg, defaults[idx]))
+        if posonly and idx == len(posonly) - 1:
+            parts.append("/")
+
+    if args.vararg is not None:
+        parts.append("*" + fmt_arg(args.vararg))
+    elif args.kwonlyargs:
+        parts.append("*")
+
+    for kwarg, kwdef in zip(args.kwonlyargs, args.kw_defaults):
+        parts.append(fmt_arg(kwarg, kwdef))
+
+    if args.kwarg is not None:
+        parts.append("**" + fmt_arg(args.kwarg))
+
+    sig = ", ".join(parts)
+    if len(sig) > 84:
+        sig = sig[:81] + "..."
+    return sig
+
+
+def _parse_with_ast(source: str, rel_posix: str) -> dict[str, Any]:
+    """Extract imports, public/module symbols, base classes, and line numbers via AST."""
+    tree = ast.parse(source, filename=rel_posix)
+    imports: list[str] = []
+    from_imports: list[dict[str, Any]] = []
+    symbols: list[dict[str, Any]] = []
+    base_classes: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            from_imports.append(
+                {
+                    "module": node.module or "",
+                    "names": [alias.name for alias in node.names],
+                    "level": node.level or 0,
+                }
+            )
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+            ret = ""
+            if node.returns is not None:
+                try:
+                    ret_s = ast.unparse(node.returns)
+                    if len(ret_s) <= 28:
+                        ret = f" -> {ret_s}"
+                except Exception:
+                    pass
+            sig = f"{prefix} {node.name}({_format_args(node.args)}){ret}"
+            symbols.append(
+                {
+                    "name": node.name,
+                    "kind": "def",
+                    "signature": sig,
+                    "lineno": node.lineno,
+                    "public": not node.name.startswith("_"),
+                }
+            )
+        elif isinstance(node, ast.ClassDef):
+            bases: list[str] = []
+            for base in node.bases:
+                try:
+                    bname = ast.unparse(base)
+                except Exception:
+                    bname = ""
+                if bname:
+                    bases.append(bname)
+                    base_classes.append(bname)
+            base_s = f"({', '.join(bases)})" if bases else ""
+            methods: list[str] = []
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if not item.name.startswith("_") or item.name == "__init__":
+                        methods.append(f"{item.name}({_format_args(item.args)})")
+            symbols.append(
+                {
+                    "name": node.name,
+                    "kind": "class",
+                    "signature": f"class {node.name}{base_s}",
+                    "lineno": node.lineno,
+                    "public": not node.name.startswith("_"),
+                    "methods": methods[:6],
+                }
+            )
+
+    return {
+        "parse_mode": "ast",
+        "syntax_error": None,
+        "imports": sorted(set(imports)),
+        "from_imports": from_imports,
+        "symbols": symbols,
+        "base_classes": sorted(set(base_classes)),
+    }
+
+
+def _parse_with_regex_fallback(
+    source: str, syntax_err: str, prior_entry: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Regex fallback when a half-edited file raises SyntaxError, merged with prior cache."""
+    imports: set[str] = set()
+    from_imports: list[dict[str, Any]] = []
+    symbols: list[dict[str, Any]] = []
+    seen_sym_names: set[str] = set()
+    base_classes: set[str] = set()
+
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        m_imp = RE_IMPORT.match(line)
+        if m_imp:
+            for chunk in m_imp.group(1).split(","):
+                mod = chunk.strip().split(" as ")[0].strip()
+                if mod:
+                    imports.add(mod)
+            continue
+
+        m_from = RE_FROM_IMPORT.match(line)
+        if m_from:
+            raw_mod = m_from.group(1).strip()
+            level = len(raw_mod) - len(raw_mod.lstrip("."))
+            mod = raw_mod.lstrip(".")
+            raw_names = m_from.group(2).replace("(", "").replace(")", "")
+            names = [
+                n.strip().split(" as ")[0].strip()
+                for n in raw_names.split(",")
+                if n.strip()
+            ]
+            from_imports.append({"module": mod, "names": names, "level": level})
+            continue
+
+        m_cls = RE_CLASS.match(line)
+        if m_cls and not line.startswith((" ", "\t")):
+            cname = m_cls.group(1)
+            bases_raw = m_cls.group(2) or ""
+            if bases_raw:
+                for b in bases_raw.strip("()").split(","):
+                    b_clean = b.strip()
+                    if b_clean:
+                        base_classes.add(b_clean)
+            symbols.append(
+                {
+                    "name": cname,
+                    "kind": "class",
+                    "signature": f"class {cname}{bases_raw}",
+                    "lineno": lineno,
+                    "public": not cname.startswith("_"),
+                    "methods": [],
+                }
+            )
+            seen_sym_names.add(cname)
+            continue
+
+        m_def = RE_DEF.match(line)
+        if m_def and m_def.group(1) == "":
+            is_async = bool(m_def.group(2))
+            fname = m_def.group(3)
+            args_s = m_def.group(4).strip()
+            if len(args_s) > 84:
+                args_s = args_s[:81] + "..."
+            prefix = "async def" if is_async else "def"
+            symbols.append(
+                {
+                    "name": fname,
+                    "kind": "def",
+                    "signature": f"{prefix} {fname}({args_s})",
+                    "lineno": lineno,
+                    "public": not fname.startswith("_"),
+                }
+            )
+            seen_sym_names.add(fname)
+
+    # Merge any prior cached data that was not recovered by regex on the broken edit.
+    if prior_entry:
+        imports.update(prior_entry.get("imports", []))
+        base_classes.update(prior_entry.get("base_classes", []))
+        seen_from = {
+            (fi.get("module", ""), tuple(fi.get("names", [])), fi.get("level", 0))
+            for fi in from_imports
+        }
+        for fi in prior_entry.get("from_imports", []):
+            key = (fi.get("module", ""), tuple(fi.get("names", [])), fi.get("level", 0))
+            if key not in seen_from:
+                from_imports.append(fi)
+                seen_from.add(key)
+        for sym in prior_entry.get("symbols", []):
+            if sym.get("name") not in seen_sym_names:
+                symbols.append(sym)
+                seen_sym_names.add(sym.get("name", ""))
+
+    return {
+        "parse_mode": "regex_fallback",
+        "syntax_error": syntax_err,
+        "imports": sorted(imports),
+        "from_imports": from_imports,
+        "symbols": symbols,
+        "base_classes": sorted(base_classes),
+    }
+
+
+class RepoGraph:
+    """In-memory AST + dark-matter coupling graph for a repository."""
+
+    def __init__(self, root: Path, use_cache: bool = True) -> None:
+        self.root = root.resolve()
+        self.use_cache = use_cache
+        self.cache_path = self.root / ".blackbox" / "graph_cache.json"
+        self.files: dict[str, dict[str, Any]] = {}
+        self.module_to_file: dict[str, str] = {}
+        self.imports_map: dict[str, set[str]] = defaultdict(set)
+        self.imported_by: dict[str, set[str]] = defaultdict(set)
+        self.fixture_deps: dict[str, set[str]] = defaultdict(set)
+        self.couplings: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
+        self.pools: dict[str, dict[str, Any]] = {}  # dir_posix -> {members, canary, count}
+        self.file_to_pool: dict[str, str] = {}  # rel_posix -> dir_posix
+
+    def build(self) -> None:
+        prior_cache = self._load_cache() if self.use_cache else {}
+        discovered = self._discover_python_files()
+        cache_dirty = False
+
+        for rel_posix, full_path in discovered:
+            try:
+                st = full_path.stat()
+            except OSError:
+                continue
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+            cached = prior_cache.get(rel_posix)
+            if (
+                cached is not None
+                and cached.get("mtime_ns") == mtime_ns
+                and cached.get("size") == size
+                and cached.get("parse_mode") == "ast"
+            ):
+                self.files[rel_posix] = cached
+                continue
+
+            try:
+                source = full_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+
+            try:
+                parsed = _parse_with_ast(source, rel_posix)
+            except SyntaxError as exc:
+                err_msg = f"SyntaxError line {exc.lineno or '?'}: {exc.msg}"
+                parsed = _parse_with_regex_fallback(source, err_msg, cached)
+                self.warnings.append(f"{rel_posix}: regex fallback ({err_msg})")
+
+            parsed["mtime_ns"] = mtime_ns
+            parsed["size"] = size
+            self.files[rel_posix] = parsed
+            cache_dirty = True
+
+        # Prune deleted files from cache.
+        if set(prior_cache.keys()) != set(self.files.keys()):
+            cache_dirty = True
+
+        if self.use_cache and cache_dirty:
+            self._save_cache()
+
+        self._build_edges()
+        self._load_couplings()
+        self._detect_fanout_pools()
+
+    def _discover_python_files(self) -> list[tuple[str, Path]]:
+        results: list[tuple[str, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS and not d.endswith(".egg-info")
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(".py"):
+                    continue
+                full = Path(dirpath) / fname
+                rel = full.relative_to(self.root).as_posix()
+                results.append((rel, full))
+        return results
+
+    def _load_cache(self) -> dict[str, dict[str, Any]]:
+        if not self.cache_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("version") == CACHE_VERSION:
+                files = raw.get("files", {})
+                if isinstance(files, dict):
+                    return files
+        except Exception:
+            return {}
+        return {}
+
+    def _save_cache(self) -> None:
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"version": CACHE_VERSION, "files": self.files}
+            self.cache_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True),
+                encoding="utf-8",
+                newline="\n",
+            )
+        except OSError:
+            pass
+
+    def _resolve_module(self, mod_name: str) -> str | None:
+        if not mod_name:
+            return None
+        parts = mod_name.split(".")
+        for end in range(len(parts), 0, -1):
+            candidate = ".".join(parts[:end])
+            if candidate in self.module_to_file:
+                return self.module_to_file[candidate]
+        return None
+
+    def _resolve_relative_base(self, rel_posix: str, level: int) -> list[str]:
+        pkg_parts = rel_posix[:-3].split("/")[:-1]
+        # level == 1 means current package; level == 2 means parent package, etc.
+        up = level - 1
+        if up > len(pkg_parts):
+            return []
+        return pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
+
+    def _build_edges(self) -> None:
+        for rel_posix in self.files:
+            for mod in _module_names_for_file(rel_posix):
+                self.module_to_file.setdefault(mod, rel_posix)
+
+        for rel_posix, entry in self.files.items():
+            for imp in entry.get("imports", []):
+                target = self._resolve_module(imp)
+                if target and target != rel_posix:
+                    self.imports_map[rel_posix].add(target)
+                    self.imported_by[target].add(rel_posix)
+
+            for fi in entry.get("from_imports", []):
+                level = int(fi.get("level", 0) or 0)
+                mod = str(fi.get("module", "") or "")
+                names = [str(n) for n in fi.get("names", [])]
+
+                if level > 0:
+                    base_parts = self._resolve_relative_base(rel_posix, level)
+                    if mod:
+                        full_mod = ".".join(base_parts + mod.split("."))
+                    else:
+                        full_mod = ".".join(base_parts)
+                else:
+                    full_mod = mod
+
+                matched_any = False
+                for name in names:
+                    if name == "*":
+                        continue
+                    sub_mod = f"{full_mod}.{name}" if full_mod else name
+                    sub_target = self._resolve_module(sub_mod)
+                    if sub_target and sub_target != rel_posix:
+                        self.imports_map[rel_posix].add(sub_target)
+                        self.imported_by[sub_target].add(rel_posix)
+                        matched_any = True
+
+                if full_mod:
+                    base_target = self._resolve_module(full_mod)
+                    if base_target and base_target != rel_posix:
+                        if not matched_any or not base_target.endswith("__init__.py"):
+                            self.imports_map[rel_posix].add(base_target)
+                            self.imported_by[base_target].add(rel_posix)
+
+        # Implicit pytest conftest.py fixture edges for test modules.
+        conftests = {p for p in self.files if Path(p).name == "conftest.py"}
+        for rel_posix in self.files:
+            p = Path(rel_posix)
+            is_test = (
+                p.name.startswith("test_")
+                or p.name.endswith("_test.py")
+                or "tests" in p.parts
+            )
+            if not is_test or p.name == "conftest.py":
+                continue
+            cur = p.parent
+            while True:
+                cand = (cur / "conftest.py").as_posix()
+                if cand.startswith("./"):
+                    cand = cand[2:]
+                if cand in conftests:
+                    self.fixture_deps[rel_posix].add(cand)
+                    self.imports_map[rel_posix].add(cand)
+                    self.imported_by[cand].add(rel_posix)
+                if cur == Path(".") or cur == cur.parent:
+                    break
+                cur = cur.parent
+
+    def _load_couplings(self) -> None:
+        cpath = self.root / ".agents" / "couplings.json"
+        if not cpath.is_file():
+            return
+        try:
+            raw = json.loads(cpath.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self.warnings.append(f".agents/couplings.json parse error: {exc}")
+            return
+
+        items = raw.get("couplings") if isinstance(raw, dict) else raw
+        if items is None and isinstance(raw, dict):
+            items = raw.get("edges", [])
+        if not isinstance(items, list):
+            return
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            src = item.get("source") or item.get("from") or ""
+            dst = item.get("target") or item.get("to") or ""
+            if not src or not dst:
+                continue
+            self.couplings.append(
+                {
+                    "source": _norm_rel(str(src), self.root),
+                    "target": _norm_rel(str(dst), self.root),
+                    "kind": str(item.get("kind") or item.get("type") or "coupling"),
+                    "contract": str(
+                        item.get("contract")
+                        or item.get("note")
+                        or item.get("description")
+                        or ""
+                    ),
+                    "bidirectional": bool(item.get("bidirectional", True)),
+                    "symbols": [str(s) for s in item.get("symbols", [])],
+                }
+            )
+
+    def _detect_fanout_pools(self) -> None:
+        by_dir: dict[str, list[str]] = defaultdict(list)
+        for rel_posix in sorted(self.files):
+            p = Path(rel_posix)
+            if p.name in ("__init__.py", "conftest.py"):
+                continue
+            dir_posix = p.parent.as_posix()
+            if dir_posix == ".":
+                continue
+            # Leaf module: no importers except possibly its own directory's __init__.py
+            dir_init = f"{dir_posix}/__init__.py"
+            ext_importers = self.imported_by.get(rel_posix, set()) - {dir_init}
+            if not ext_importers:
+                by_dir[dir_posix].append(rel_posix)
+
+        for dir_posix, members in sorted(by_dir.items()):
+            if len(members) <= FANOUT_COLLAPSE_THRESHOLD:
+                continue
+
+            # Group by uniform archetype (shared local imports / base classes / public interface).
+            buckets: dict[tuple[Any, ...], list[str]] = defaultdict(list)
+            for m in members:
+                entry = self.files[m]
+                loc_imps = tuple(sorted(self.imports_map.get(m, set())))
+                bases = tuple(sorted(entry.get("base_classes", [])))
+                pub_defs = tuple(
+                    sorted(
+                        s["name"]
+                        for s in entry.get("symbols", [])
+                        if s.get("public") and s.get("kind") == "def"
+                    )
+                )
+                if loc_imps or bases:
+                    key: tuple[Any, ...] = ("dep", loc_imps, bases)
+                elif pub_defs:
+                    key = ("iface", pub_defs)
+                else:
+                    key = ("leaf",)
+                buckets[key].append(m)
+
+            # Collapse any uniform bucket with > 8 modules; if split slightly by extra helper
+            # imports, check if > 8 share a common non-empty local import or public function.
+            collapsed: list[str] = []
+            for group in buckets.values():
+                if len(group) > FANOUT_COLLAPSE_THRESHOLD:
+                    collapsed.extend(group)
+
+            if not collapsed:
+                import_freq: dict[str, list[str]] = defaultdict(list)
+                sym_freq: dict[str, list[str]] = defaultdict(list)
+                for m in members:
+                    for imp in self.imports_map.get(m, set()):
+                        import_freq[imp].append(m)
+                    for s in self.files[m].get("symbols", []):
+                        if s.get("public"):
+                            sym_freq[s["name"]].append(m)
+                best = max(
+                    list(import_freq.values()) + list(sym_freq.values()),
+                    key=len,
+                    default=[],
+                )
+                if len(best) > FANOUT_COLLAPSE_THRESHOLD:
+                    collapsed = sorted(set(best))
+
+            if len(collapsed) > FANOUT_COLLAPSE_THRESHOLD:
+                collapsed = sorted(set(collapsed))
+                canary = collapsed[0]
+                self.pools[dir_posix] = {
+                    "dir": dir_posix,
+                    "members": collapsed,
+                    "count": len(collapsed),
+                    "canary": canary,
+                }
+                for m in collapsed:
+                    self.file_to_pool[m] = dir_posix
+
+    def format_collapsed_list(self, files: set[str] | list[str]) -> list[str]:
+        """Replace collapsed pool members with `dir/* (<N> modules -> canary: <mod>)`."""
+        pool_hits: dict[str, list[str]] = defaultdict(list)
+        singles: list[str] = []
+        for f in sorted(set(files)):
+            pool_dir = self.file_to_pool.get(f)
+            if pool_dir is not None:
+                pool_hits[pool_dir].append(f)
+            else:
+                singles.append(f)
+
+        out: list[str] = []
+        for pool_dir in sorted(pool_hits):
+            hits = pool_hits[pool_dir]
+            if len(hits) > FANOUT_COLLAPSE_THRESHOLD:
+                canary = hits[0]
+                out.append(f"{pool_dir}/* ({len(hits)} modules -> canary: {canary})")
+            else:
+                out.extend(hits)
+        out.extend(singles)
+        return sorted(out)
+
+    def matching_couplings(self, target_files: set[str], symbol: str | None = None) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        for edge in self.couplings:
+            src, dst = edge["source"], edge["target"]
+            hit = src in target_files or dst in target_files
+            if not hit and symbol:
+                sym_l = symbol.lower()
+                hit = (
+                    sym_l in src.lower()
+                    or sym_l in dst.lower()
+                    or sym_l in edge.get("contract", "").lower()
+                    or any(sym_l == s.lower() for s in edge.get("symbols", []))
+                )
+            if hit:
+                matches.append(edge)
+        return matches
+
+    def resolve_query(self, query: str) -> tuple[list[str], str | None]:
+        """Resolve `<symbol_or_file>` (including `file::symbol`) into (matched_files, symbol_filter)."""
+        raw = query.strip()
+        sym_filter: str | None = None
+        if "::" in raw:
+            file_part, sym_filter = raw.split("::", 1)
+            raw = file_part.strip()
+            sym_filter = sym_filter.strip() or None
+
+        norm = _norm_rel(raw, self.root)
+
+        # 1. Exact relative path match (Python file or non-Python coupled file)
+        if norm in self.files:
+            return [norm], sym_filter
+
+        # 2. Dotted Python module name
+        if raw in self.module_to_file:
+            return [self.module_to_file[raw]], sym_filter
+
+        # 3. Basename or path suffix match
+        suffix_hits = [
+            f
+            for f in sorted(self.files)
+            if f == norm or f.endswith(f"/{norm}") or Path(f).name == norm
+        ]
+        if suffix_hits:
+            return suffix_hits[:3], sym_filter
+
+        # 4. Non-Python file referenced in couplings.json
+        coupling_files = {
+            f
+            for e in self.couplings
+            for f in (e["source"], e["target"])
+            if f == norm or f.endswith(f"/{norm}") or Path(f).name == norm
+        }
+        if coupling_files:
+            return sorted(coupling_files)[:3], sym_filter
+
+        # 5. Symbol definition lookup across indexed Python files
+        sym_hits: list[str] = []
+        for f, entry in sorted(self.files.items()):
+            for s in entry.get("symbols", []):
+                if s.get("name") == raw:
+                    sym_hits.append(f)
+                    break
+                for m in s.get("methods", []):
+                    if m.split("(", 1)[0] == raw:
+                        sym_hits.append(f)
+                        break
+        if sym_hits:
+            return sorted(set(sym_hits))[:4], raw
+
+        # 6. Substring fallback on symbol names
+        sub_hits: list[str] = []
+        raw_l = raw.lower()
+        for f, entry in sorted(self.files.items()):
+            if any(raw_l in s.get("name", "").lower() for s in entry.get("symbols", [])):
+                sub_hits.append(f)
+        if sub_hits:
+            return sub_hits[:3], raw
+
+        return [], sym_filter or raw
+
+    def render_impact(self, query: str) -> str:
+        """Render strictly < 35 lines of impact analysis."""
+        matched_files, sym_filter = self.resolve_query(query)
+        lines: list[str] = []
+
+        if not matched_files:
+            couplings = self.matching_couplings(set(), symbol=query)
+            lines.append(f"IMPACT: {query} (no Python AST match)")
+            if couplings:
+                lines.append("Couplings (.agents/couplings.json):")
+                for c in couplings[:6]:
+                    arrow = "<->" if c["bidirectional"] else "->"
+                    note = f" | {c['contract']}" if c["contract"] else ""
+                    lines.append(f"  - {c['source']} {arrow} {c['target']} [{c['kind']}]{note}")
+            else:
+                lines.append("  No matching file, symbol, or coupling edge found.")
+            return "\n".join(lines[:MAX_IMPACT_LINES])
+
+        primary = matched_files[0]
+        extra = f" (+{len(matched_files) - 1} other matches)" if len(matched_files) > 1 else ""
+        sym_tag = f"::{sym_filter}" if sym_filter else ""
+        lines.append(f"IMPACT: {primary}{sym_tag}{extra}")
+
+        for f in matched_files:
+            entry = self.files.get(f)
+            if entry and entry.get("parse_mode") == "regex_fallback":
+                lines.append(f"WARN: {f} parsed via regex fallback ({entry.get('syntax_error')})")
+
+        # Public signatures
+        sig_lines: list[str] = []
+        for f in matched_files:
+            entry = self.files.get(f)
+            if not entry:
+                continue
+            prefix = f"{f}:" if len(matched_files) > 1 else ""
+            for s in entry.get("symbols", []):
+                if sym_filter and s["name"] != sym_filter and not any(
+                    m.startswith(sym_filter + "(") for m in s.get("methods", [])
+                ):
+                    continue
+                if not sym_filter and not s.get("public", True):
+                    continue
+                sig_lines.append(f"  - L{s['lineno']} {prefix}{s['signature']}")
+        if sig_lines:
+            lines.append("Public Signatures:")
+            lines.extend(sig_lines[:8])
+            if len(sig_lines) > 8:
+                lines.append(f"  ... (+{len(sig_lines) - 8} more signatures)")
+
+        # 1-hop AST callers (with fan-out collapse)
+        all_callers: set[str] = set()
+        for f in matched_files:
+            all_callers.update(self.imported_by.get(f, set()))
+        all_callers -= set(matched_files)
+        collapsed_callers = self.format_collapsed_list(all_callers)
+        lines.append(f"1-Hop AST Consumers ({len(all_callers)} files):")
+        if collapsed_callers:
+            for item in collapsed_callers[:10]:
+                lines.append(f"  - {item}")
+            if len(collapsed_callers) > 10:
+                lines.append(f"  ... (+{len(collapsed_callers) - 10} more consumers)")
+        else:
+            lines.append("  - (none)")
+
+        # 1-hop local dependencies
+        all_deps: set[str] = set()
+        for f in matched_files:
+            all_deps.update(self.imports_map.get(f, set()))
+        all_deps -= set(matched_files)
+        if all_deps:
+            dep_list = sorted(all_deps)
+            preview = ", ".join(dep_list[:6])
+            if len(dep_list) > 6:
+                preview += f", ... (+{len(dep_list) - 6})"
+            lines.append(f"1-Hop Local Deps ({len(dep_list)}): {preview}")
+
+        # Relevant collapsed pools in target directory
+        target_dirs = {Path(f).parent.as_posix() for f in matched_files}
+        rel_pools = [p for d, p in self.pools.items() if d in target_dirs]
+        if rel_pools:
+            lines.append("Collapsed Leaf Pools:")
+            for p in rel_pools[:3]:
+                lines.append(f"  - {p['dir']}/* ({p['count']} modules -> canary: {p['canary']})")
+
+        # Dark-matter couplings
+        couplings = self.matching_couplings(set(matched_files), symbol=sym_filter)
+        if couplings:
+            lines.append("Dark-Matter Couplings (.agents/couplings.json):")
+            for c in couplings[:5]:
+                arrow = "<->" if c["bidirectional"] else "->"
+                note = f" | {c['contract']}" if c["contract"] else ""
+                lines.append(f"  - {c['source']} {arrow} {c['target']} [{c['kind']}]{note}")
+
+        if len(lines) > MAX_IMPACT_LINES:
+            kept = lines[: MAX_IMPACT_LINES - 1]
+            kept.append(f"... ({len(lines) - len(kept)} lines truncated; cap < 35)")
+            lines = kept
+        return "\n".join(lines)
+
+    def _one_hop_neighbors(self, file_set: set[str]) -> tuple[set[str], set[str]]:
+        """Return (dependencies_and_fixtures_and_couplings, consumers_and_couplings) for a set."""
+        deps: set[str] = set()
+        consumers: set[str] = set()
+        for f in file_set:
+            deps.update(self.imports_map.get(f, set()))
+            consumers.update(self.imported_by.get(f, set()))
+            for edge in self.couplings:
+                if edge["source"] == f:
+                    deps.add(edge["target"])
+                    if edge["bidirectional"]:
+                        consumers.add(edge["target"])
+                elif edge["target"] == f:
+                    consumers.add(edge["source"])
+                    if edge["bidirectional"]:
+                        deps.add(edge["source"])
+        return deps - file_set, consumers - file_set
+
+    def render_lock_check(self, w1_raw: list[str], w2_raw: list[str]) -> str:
+        """Check direct overlaps, direct cross-edges, and shared 1-hop chokepoints."""
+        w1 = {_norm_rel(p, self.root) for p in w1_raw if p.strip()}
+        w2 = {_norm_rel(p, self.root) for p in w2_raw if p.strip()}
+
+        direct_overlap = sorted(w1 & w2)
+
+        # Direct cross-edges between W1 and W2
+        cross_edges: list[str] = []
+        for a in sorted(w1):
+            for b in sorted(w2):
+                if b in self.imports_map.get(a, set()):
+                    cross_edges.append(f"{a} -> {b} (AST import)")
+                if a in self.imports_map.get(b, set()):
+                    cross_edges.append(f"{b} -> {a} (AST import)")
+        for edge in self.couplings:
+            s, t = edge["source"], edge["target"]
+            if (s in w1 and t in w2) or (s in w2 and t in w1):
+                cross_edges.append(f"{s} <-> {t} (couplings.json: {edge['kind']})")
+
+        w1_deps, w1_consumers = self._one_hop_neighbors(w1)
+        w2_deps, w2_consumers = self._one_hop_neighbors(w2)
+
+        shared_deps = sorted((w1_deps & w2_deps) - set(direct_overlap))
+        shared_consumers = sorted((w1_consumers & w2_consumers) - set(direct_overlap) - set(shared_deps))
+
+        lines: list[str] = []
+        has_conflict = bool(direct_overlap or cross_edges or shared_deps or shared_consumers)
+        if not has_conflict:
+            lines.append("LOCK-CHECK: CLEAN (disjoint scopes, 0 shared 1-hop chokepoints)")
+            lines.append(f"  W1 ({len(w1)}): {', '.join(sorted(w1))}")
+            lines.append(f"  W2 ({len(w2)}): {', '.join(sorted(w2))}")
+            return "\n".join(lines)
+
+        lines.append("LOCK-CHECK: CHOKEPOINTS DETECTED")
+        if direct_overlap:
+            lines.append("Direct Path Overlaps:")
+            for f in direct_overlap:
+                lines.append(f"  - {f}  => Lock: WRITE: W1 | READ-ONLY: W2")
+
+        if cross_edges:
+            lines.append("Direct Cross-Worker Couplings:")
+            for e in sorted(set(cross_edges)):
+                lines.append(f"  - {e}")
+
+        if shared_deps:
+            lines.append("Shared 1-Hop Dependency / Fixture Chokepoints:")
+            for f in shared_deps:
+                tag = " (pytest fixture)" if Path(f).name == "conftest.py" else ""
+                lines.append(f"  - {f}{tag}  => Lock: WRITE: W1 | READ-ONLY: W2")
+
+        if shared_consumers:
+            lines.append("Shared 1-Hop Integration Consumers:")
+            for f in shared_consumers:
+                lines.append(f"  - {f}  => Lock: WRITE: W1 | READ-ONLY: W2")
+
+        return "\n".join(lines)
+
+    def render_module_map(self) -> str:
+        """Render `.agents/rules/module-map.md` strictly under 12,000 bytes."""
+        header = [
+            "---",
+            "trigger: model_decision",
+            'description: "Auto-generated AST architectural hub map, modular leaf pools, and dark-matter couplings for blast-radius planning."',
+            "---",
+            "",
+            "# Repository Module Map (Auto-Generated by `scripts/repo_graph.py`)",
+            "",
+            f"- **Indexed Python files:** `{len(self.files)}` | **Collapsed leaf pools:** `{len(self.pools)}` | **Couplings:** `{len(self.couplings)}`",
+            "- **Pre-flight commands:** `python scripts/repo_graph.py --impact \"<symbol_or_file>\"` | `python scripts/repo_graph.py --lock-check <W1...> -- <W2...>`",
+            "",
+        ]
+
+        # Rank architectural hubs (exclude collapsed leaves)
+        ranked: list[tuple[int, int, str]] = []
+        for f in self.files:
+            if f in self.file_to_pool:
+                continue
+            in_deg = len(self.imported_by.get(f, set()))
+            out_deg = len(self.imports_map.get(f, set()))
+            ranked.append((in_deg, out_deg, f))
+        ranked.sort(key=lambda t: (-t[0], -t[1], t[2]))
+
+        hub_rows: list[str] = [
+            "## Top Architectural Hubs",
+            "",
+            "| Module | Fan-In | Fan-Out | Key Public Symbols |",
+            "|---|---:|---:|---|",
+        ]
+        for in_deg, out_deg, f in ranked[:40]:
+            syms = [
+                s["name"]
+                for s in self.files[f].get("symbols", [])
+                if s.get("public", True)
+            ][:4]
+            sym_str = ", ".join(f"`{s}`" for s in syms) if syms else "—"
+            hub_rows.append(f"| `{f}` | {in_deg} | {out_deg} | {sym_str} |")
+
+        pool_rows: list[str] = []
+        if self.pools:
+            pool_rows.extend(["", "## Collapsed Modular Leaf Pools", ""])
+            for p in self.pools.values():
+                pool_rows.append(
+                    f"- `{p['dir']}/*` ({p['count']} modules -> canary: `{p['canary']}`)"
+                )
+
+        coupling_rows: list[str] = []
+        if self.couplings:
+            coupling_rows.extend(["", "## Dark-Matter Couplings (`.agents/couplings.json`)", ""])
+            for c in self.couplings[:25]:
+                arrow = "<->" if c["bidirectional"] else "->"
+                note = f" — {c['contract']}" if c["contract"] else ""
+                coupling_rows.append(f"- `{c['source']}` {arrow} `{c['target']}` (`{c['kind']}`){note}")
+
+        sections = header + hub_rows + pool_rows + coupling_rows
+        content = "\n".join(sections).rstrip() + "\n"
+
+        # Enforce strict < 12,000-byte budget cleanly on line boundaries.
+        while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(hub_rows) > 6:
+            hub_rows.pop()
+            sections = header + hub_rows + pool_rows + coupling_rows
+            content = "\n".join(sections).rstrip() + "\n"
+        while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(coupling_rows) > 3:
+            coupling_rows.pop()
+            sections = header + hub_rows + pool_rows + coupling_rows
+            content = "\n".join(sections).rstrip() + "\n"
+        while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(pool_rows) > 3:
+            pool_rows.pop()
+            sections = header + hub_rows + pool_rows + coupling_rows
+            content = "\n".join(sections).rstrip() + "\n"
+
+        return content
+
+    def corpus_source_bytes(self) -> int:
+        return sum(int(entry.get("size", 0) or 0) for entry in self.files.values())
+
+    def capped_neighborhood_bytes(self, file_set: set[str]) -> int:
+        """Sum bytes of files in `file_set`, capping each collapsed fan-out pool to 1 canary."""
+        total = 0
+        seen_pools: set[str] = set()
+        for f in sorted(file_set):
+            if f not in self.files:
+                continue
+            pool_dir = self.file_to_pool.get(f)
+            if pool_dir is not None:
+                if pool_dir in seen_pools:
+                    continue
+                seen_pools.add(pool_dir)
+                canary = self.pools[pool_dir]["canary"]
+                total += int(self.files.get(canary, {}).get("size", 0) or 0)
+            else:
+                total += int(self.files[f].get("size", 0) or 0)
+        return total
+
+    def impact_telemetry_meta(self, query: str) -> tuple[str, int]:
+        """Return (canonical_target, capped_1hop_neighborhood_bytes) for an --impact query."""
+        matched_files, sym_filter = self.resolve_query(query)
+        if not matched_files:
+            return (_norm_rel(query, self.root), 0)
+        primary = matched_files[0]
+        canonical = f"{primary}::{sym_filter}" if sym_filter else primary
+        neighborhood: set[str] = set(matched_files)
+        for f in matched_files:
+            neighborhood.update(self.imported_by.get(f, set()))
+            neighborhood.update(self.imports_map.get(f, set()))
+        return (canonical, self.capped_neighborhood_bytes(neighborhood))
+
+    def lock_check_telemetry_meta(self, w1_raw: list[str], w2_raw: list[str]) -> tuple[str, int]:
+        """Return (canonical_target, capped_1hop_neighborhood_bytes) for a --lock-check query."""
+        w1 = {_norm_rel(p, self.root) for p in w1_raw if p.strip()}
+        w2 = {_norm_rel(p, self.root) for p in w2_raw if p.strip()}
+        canonical = f"lock:{','.join(sorted(w1))}--{','.join(sorted(w2))}"
+        w1_deps, _ = self._one_hop_neighbors(w1)
+        w2_deps, _ = self._one_hop_neighbors(w2)
+        neighborhood = w1 | w2 | w1_deps | w2_deps
+        return (canonical, self.capped_neighborhood_bytes(neighborhood))
+
+    def write_module_map(self) -> Path:
+        out_path = self.root / ".agents" / "rules" / "module-map.md"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        content = self.render_module_map()
+        out_path.write_text(content, encoding="utf-8", newline="\n")
+        return out_path
+
+
+def _parse_cli(argv: list[str]) -> dict[str, Any]:
+    """Parse CLI arguments including `--lock-check <A...> -- <B...>` reliably."""
+    opts: dict[str, Any] = {
+        "root": Path.cwd(),
+        "no_cache": False,
+        "impact": None,
+        "lock_check": None,
+        "write_map": False,
+        "help": False,
+    }
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-h", "--help"):
+            opts["help"] = True
+            return opts
+        if tok == "--root":
+            if i + 1 >= len(argv):
+                raise ValueError("--root requires a directory path")
+            opts["root"] = Path(argv[i + 1])
+            i += 2
+            continue
+        if tok == "--no-cache":
+            opts["no_cache"] = True
+            i += 1
+            continue
+        if tok == "--write-map":
+            opts["write_map"] = True
+            i += 1
+            continue
+        if tok == "--impact":
+            if i + 1 >= len(argv):
+                raise ValueError("--impact requires a symbol or file path")
+            opts["impact"] = argv[i + 1]
+            i += 2
+            continue
+        if tok == "--lock-check":
+            rest = argv[i + 1 :]
+            if "--" not in rest:
+                raise ValueError("--lock-check requires `--` separator: --lock-check <W1...> -- <W2...>")
+            sep = rest.index("--")
+            w1_raw = rest[:sep]
+            tail = rest[sep + 1 :]
+            # Allow optional trailing --root / --no-cache after W2 list
+            w2_raw: list[str] = []
+            j = 0
+            while j < len(tail):
+                if tail[j] == "--root" and j + 1 < len(tail):
+                    opts["root"] = Path(tail[j + 1])
+                    j += 2
+                elif tail[j] == "--no-cache":
+                    opts["no_cache"] = True
+                    j += 1
+                else:
+                    w2_raw.append(tail[j])
+                    j += 1
+            if not w1_raw or not w2_raw:
+                raise ValueError("--lock-check requires at least one file on both sides of `--`")
+            opts["lock_check"] = (w1_raw, w2_raw)
+            return opts
+        raise ValueError(f"Unknown argument: {tok}")
+    return opts
+
+
+def _usage() -> str:
+    return (
+        "Usage:\n"
+        "  python scripts/repo_graph.py [--root <dir>] --impact <symbol_or_file>\n"
+        "  python scripts/repo_graph.py [--root <dir>] --lock-check <W1_files...> -- <W2_files...>\n"
+        "  python scripts/repo_graph.py [--root <dir>] --write-map\n"
+    )
+
+
+def _log_metric(root: Path, **kwargs: Any) -> None:
+    """Silently append telemetry to .blackbox/prism_metrics.db (zero stdout/stderr)."""
+    try:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import prism_gain  # type: ignore[import-not-found]
+
+        prism_gain.log_event(root, **kwargs)
+    except Exception:
+        pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        opts = _parse_cli(sys.argv[1:] if argv is None else argv)
+    except ValueError as exc:
+        print(f"Error: {exc}\n{_usage()}", file=sys.stderr)
+        return 2
+
+    if opts["help"] or not (opts["impact"] or opts["lock_check"] or opts["write_map"]):
+        print(_usage().rstrip())
+        return 0 if opts["help"] else 2
+
+    t0 = time.monotonic()
+    graph = RepoGraph(root=opts["root"], use_cache=not opts["no_cache"])
+    graph.build()
+    files_scanned = len(graph.files)
+    corpus_bytes = graph.corpus_source_bytes()
+
+    if opts["impact"]:
+        out = graph.render_impact(opts["impact"])
+        print(out)
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        target_key, nb_bytes = graph.impact_telemetry_meta(opts["impact"])
+        _log_metric(
+            graph.root,
+            tool="repo_graph",
+            mode="impact",
+            target=target_key,
+            emitted_bytes=len((out + "\n").encode("utf-8")),
+            elapsed_ms=elapsed_ms,
+            files_scanned=files_scanned,
+            corpus_bytes=corpus_bytes,
+            neighborhood_bytes=nb_bytes,
+        )
+    if opts["lock_check"]:
+        w1, w2 = opts["lock_check"]
+        out = graph.render_lock_check(w1, w2)
+        print(out)
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        target_key, nb_bytes = graph.lock_check_telemetry_meta(w1, w2)
+        _log_metric(
+            graph.root,
+            tool="repo_graph",
+            mode="lock_check",
+            target=target_key,
+            emitted_bytes=len((out + "\n").encode("utf-8")),
+            elapsed_ms=elapsed_ms,
+            files_scanned=files_scanned,
+            corpus_bytes=corpus_bytes,
+            neighborhood_bytes=nb_bytes,
+        )
+    if opts["write_map"]:
+        out_path = graph.write_module_map()
+        size = out_path.stat().st_size
+        msg = f"WROTE {out_path.relative_to(graph.root).as_posix()} ({size} bytes)"
+        print(msg)
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        _log_metric(
+            graph.root,
+            tool="repo_graph",
+            mode="write_map",
+            target=out_path.relative_to(graph.root).as_posix(),
+            emitted_bytes=len((msg + "\n").encode("utf-8")),
+            elapsed_ms=elapsed_ms,
+            files_scanned=files_scanned,
+            corpus_bytes=corpus_bytes,
+            neighborhood_bytes=0,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
