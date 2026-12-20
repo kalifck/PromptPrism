@@ -1,29 +1,29 @@
-# PromptPrism
+# PromptPrism v2
 
-> Strictly read-only, codebase-grounded reality compiler for AI coding agents (Google Antigravity, Claude Code, OpenCode / T3 Code, Cursor / Codex). Refracts a single casual human prompt through live repository files into disjoint file locks, verified wire contracts, Top-4 Bug Pre-Flight checks, a 10x Leap Check, and Mode 2b Visual Eyeball Sign-Off.
+> Portable, zero-dependency Google Antigravity Workspace Customization kit anchored by a strictly read-only Codebase-Grounded Reality Compiler & Falsification Ratchet (`@prompt-prism`), paired with a Flash context-firewall scout (`@scout-medic`), an active AST blast-radius & lock-check engine (`scripts/repo_graph.py`), a silent-pass blackbox test runner (`scripts/bb_test.py`), a HITL `/baton` compaction handoff skill, and a non-destructive workspace installer (`prism_init.py`).
 
 ## Key Facts
 - License: Apache-2.0 (see LICENSE and NOTICE)
-- Zero runtime dependencies (pure Markdown agent definitions + bash/PowerShell installers)
-- 3-Gate Auto-Bypass Router: skips trivial 1-2 file fixes (0 extra tokens); cuts total tokens by 40-65% on complex multi-file PRs by eliminating failed retries and exploratory worker reads
-- Deliberately rejects auto-compounding agent memory ledgers: uses a hand-curated `<= 15`-line `.agents/founder_dna.md` project cartridge
+- Zero runtime dependencies (Python 3.10+ stdlib only + pure Markdown Antigravity/Claude/OpenCode/Cursor definitions)
+- Orthogonal 3-Tier Memory: `.agents/founder_dna.md` (<= 15-line curated product taste) + `AGENTS.md` (800-1,400 token technical Sniper Spine) + `.blackbox/BATON.md` (HITL `@HITL_OVERRIDE` + machine handoff)
+- Active AST Blast-Radius & Lock Engine (`scripts/repo_graph.py`): `mtime` cache in `.blackbox/graph_cache.json`, regex fallback on `SyntaxError`, `> 8` leaf fan-out collapse, `.agents/couplings.json` overlay, `--impact` (< 35 lines), `--lock-check`, `--write-map` (< 12 KB `model_decision` rule)
+- Silent-Pass Test Wrapper (`scripts/bb_test.py`): 1-line `PASS [...]` / `<= 3`-line `NO PASS` stdout contract with `.blackbox/latest_raw.log`, `.blackbox/latest_fail.json`, and `--show "<id>" --max-lines 40`
 
-## Zero-Clone 1-Line Install
-- macOS / Linux / WSL:
-  `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna`
-- Windows PowerShell (5.1+ / 7+):
-  `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -All -InitDna`
-- Global OpenCode / T3 Code (`@prism` in every repo):
-  - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --opencode-global`
-  - Windows: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -OpenCodeGlobal`
+## Install
+- Antigravity v2 Workspace Kit (cross-platform Python 3.10+):
+  `python prism_init.py --target /path/to/workspace [--install-global-rule] [--dry-run] [--force-scripts]`
+- Multi-harness zero-clone remote installers (Antigravity plugin, Claude Code, OpenCode / T3 Code, Cursor):
+  - macOS / Linux / WSL: `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna`
+  - Windows PowerShell: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -All -InitDna`
 
 ## Core Files
-- [README](https://github.com/kalifck/PromptPrism/blob/main/README.md): Overview, 5-band spectrum, token math, and 30-second demo
-- [Protocol Spec](https://github.com/kalifck/PromptPrism/blob/main/docs/PROTOCOL.md): Two-layer architecture, 3-Gate router, warm single-instance persistence across harnesses
-- [Engineering Thesis](https://github.com/kalifck/PromptPrism/blob/main/docs/THESIS.md): Intent vs. Grounding, Context Window Quarantine, 4-tier ROI curve, asymmetric model routing, and when NOT to use PromptPrism
-- [Antigravity Plugin](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/prompt-prism.md): Native `.agents/plugins/prompt-prism/` subagent
-- [Claude Code Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/claude-code/prompt-prism.md): Read-only `.claude/agents/prompt-prism.md`
-- [OpenCode / T3 Code Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/opencode/prism.md): `@prism` read-only subagent
-- [Cursor / Codex Rule](https://github.com/kalifck/PromptPrism/blob/main/agents/cursor-codex/prompt-prism.mdc): Portable pre-code refraction rule
-- [Founder DNA Template](https://github.com/kalifck/PromptPrism/blob/main/templates/founder_dna.example.md): Curated `<= 15`-line starter project cartridge
-- [30-Second Runnable Demo](https://github.com/kalifck/PromptPrism/blob/main/examples/demo-dashboard/README.md): Zero-setup 5,000-row dashboard with 3 planted real-world bugs to test PromptPrism live
+- [README](https://github.com/kalifck/PromptPrism/blob/main/README.md): v2 architecture, 3-tier memory model, `prism_init.py` usage, collaboration flow, and 30-second demo
+- [Protocol Spec](https://github.com/kalifck/PromptPrism/blob/main/docs/PROTOCOL.md): v2.0 Orchestrator <-> `@prompt-prism` <-> `@scout-medic` protocol
+- [Engineering Thesis](https://github.com/kalifck/PromptPrism/blob/main/docs/THESIS.md): Intent vs. Grounding, Context Window Quarantine, and ROI curve
+- [Workspace Installer](https://github.com/kalifck/PromptPrism/blob/main/prism_init.py): Non-destructive Python 3.10+ installer
+- [PromptPrism v2 Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/prompt-prism.md): Read-only Reality Compiler & Falsification Ratchet
+- [Scout-Medic Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/scout-medic.md): Flash read-only context-firewall subagent (< 180-token summaries)
+- [Baton Skill](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/skills/baton/SKILL.md): `/baton` HITL post-compaction handoff skill
+- [AST Graph Engine](https://github.com/kalifck/PromptPrism/blob/main/scripts/repo_graph.py): `--impact`, `--lock-check`, `--write-map`
+- [Blackbox Test Runner](https://github.com/kalifck/PromptPrism/blob/main/scripts/bb_test.py): Silent-pass wrapper & `--show` failure slicer
+- [Templates](https://github.com/kalifck/PromptPrism/blob/main/templates/AGENTS.template.md): `AGENTS.template.md`, `founder_dna.template.md`, `BATON.template.md`, `couplings.template.json`, `rules/context-hygiene.md`
