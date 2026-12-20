@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""PromptPrism v2 — Native Context ROI & Recall Telemetry (stdlib only).
+
+Clean-room SQLite WAL telemetry ledger stored at `<root>/.blackbox/prism_metrics.db`.
+- Append-only single-statement writes (`journal_mode=WAL`, `synchronous=NORMAL`,
+  `busy_timeout=300ms`) so parallel workers log safely in < 2ms with zero stdout noise.
+- Opt-out via `PRISM_METRICS=0`; silent no-op on any filesystem/DB error during agent runs.
+- All sliding-window analytics (10-min AST dedup, 10-min `deep_recall`, 30-min recovery
+  episodes) are computed deterministically at read time to prevent `SQLITE_BUSY_SNAPSHOT`.
+
+CLI:
+  python scripts/prism_gain.py [--days 7] [--window 500000] [--root <dir>]
+  python scripts/prism_gain.py --roots <dir1> <dir2> ...
+  python scripts/prism_gain.py --markdown
+  python scripts/prism_gain.py --json
+  python scripts/prism_gain.py --reset --yes
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from typing import Any
+from urllib.parse import quote
+
+DEFAULT_DAYS = 7
+DEFAULT_WINDOW = 500_000
+DEEP_RECALL_WINDOW_S = 600.0  # 10 minutes
+AST_DEDUP_WINDOW_S = 600.0  # 10 minutes
+EPISODE_GAP_S = 1800.0  # 30 minutes
+BUSY_TIMEOUT_MS = 300
+
+OPT_OUT_VALUES = frozenset({"0", "false", "no", "off"})
+
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        tool TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT '',
+        target TEXT NOT NULL DEFAULT '',
+        raw_bytes INTEGER NOT NULL DEFAULT 0,
+        emitted_bytes INTEGER NOT NULL DEFAULT 0,
+        exit_code INTEGER,
+        elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        max_lines INTEGER,
+        files_scanned INTEGER,
+        corpus_bytes INTEGER,
+        neighborhood_bytes INTEGER,
+        first_fail_id TEXT NOT NULL DEFAULT ''
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);",
+    "CREATE INDEX IF NOT EXISTS idx_events_tool_ts ON events(tool, ts);",
+)
+
+
+def metrics_enabled() -> bool:
+    val = os.environ.get("PRISM_METRICS", "1").strip().lower()
+    return val not in OPT_OUT_VALUES
+
+
+def est_tokens(byte_count: int | None) -> int:
+    """Estimate tokens via `max(1, bytes // 4)` for positive byte counts, else 0."""
+    if not byte_count or byte_count <= 0:
+        return 0
+    return max(1, int(byte_count) // 4)
+
+
+def default_db_path(root: Path) -> Path:
+    return root.resolve() / ".blackbox" / "prism_metrics.db"
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+    )
+    # Set busy_timeout FIRST so journal_mode=WAL transition waits cleanly under concurrency.
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS};")
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+def _ensure_schema_in_tx(conn: sqlite3.Connection) -> None:
+    for stmt in SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+
+
+def log_event(
+    root: Path,
+    *,
+    tool: str,
+    mode: str = "",
+    target: str = "",
+    raw_bytes: int = 0,
+    emitted_bytes: int = 0,
+    exit_code: int | None = None,
+    elapsed_ms: int = 0,
+    max_lines: int | None = None,
+    files_scanned: int | None = None,
+    corpus_bytes: int | None = None,
+    neighborhood_bytes: int | None = None,
+    first_fail_id: str = "",
+    ts: float | None = None,
+    db_path: Path | None = None,
+) -> None:
+    """Append a single telemetry event to SQLite WAL. Strictly silent no-op on failure."""
+    if not metrics_enabled():
+        return
+    try:
+        path = db_path.resolve() if db_path is not None else default_db_path(root)
+        now = float(time.time() if ts is None else ts)
+        params = (
+            now,
+            str(tool),
+            str(mode),
+            str(target),
+            int(raw_bytes),
+            int(emitted_bytes),
+            None if exit_code is None else int(exit_code),
+            int(elapsed_ms),
+            None if max_lines is None else int(max_lines),
+            None if files_scanned is None else int(files_scanned),
+            None if corpus_bytes is None else int(corpus_bytes),
+            None if neighborhood_bytes is None else int(neighborhood_bytes),
+            str(first_fail_id),
+        )
+        for attempt in range(3):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = _connect(path)
+                conn.execute("BEGIN IMMEDIATE;")
+                _ensure_schema_in_tx(conn)
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        ts, tool, mode, target, raw_bytes, emitted_bytes,
+                        exit_code, elapsed_ms, max_lines, files_scanned,
+                        corpus_bytes, neighborhood_bytes, first_fail_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    params,
+                )
+                conn.execute("COMMIT;")
+                return
+            except sqlite3.OperationalError:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                if attempt < 2:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                return
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+    except Exception:
+        return
+
+
+@dataclass
+class _EventRow:
+    workspace: str
+    id: int
+    ts: float
+    tool: str
+    mode: str
+    target: str
+    raw_bytes: int
+    emitted_bytes: int
+    exit_code: int | None
+    elapsed_ms: int
+    max_lines: int | None
+    files_scanned: int | None
+    corpus_bytes: int | None
+    neighborhood_bytes: int | None
+    first_fail_id: str
+
+
+@dataclass
+class _OpenEpisode:
+    target: str
+    fail_count: int
+    first_fail_id: str
+    last_ts: float
+
+
+def _load_events(db_paths: list[tuple[str, Path]], since_ts: float | None) -> list[_EventRow]:
+    rows: list[_EventRow] = []
+    for ws_key, path in db_paths:
+        if not path.is_file():
+            continue
+        conn = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000.0)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS};")
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events';"
+            ).fetchone()
+            if not exists:
+                continue
+            if since_ts is not None:
+                cur = conn.execute(
+                    """
+                    SELECT id, ts, tool, mode, target, raw_bytes, emitted_bytes,
+                           exit_code, elapsed_ms, max_lines, files_scanned,
+                           corpus_bytes, neighborhood_bytes, first_fail_id
+                    FROM events
+                    WHERE ts >= ?
+                    ORDER BY ts ASC, id ASC;
+                    """,
+                    (since_ts,),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    SELECT id, ts, tool, mode, target, raw_bytes, emitted_bytes,
+                           exit_code, elapsed_ms, max_lines, files_scanned,
+                           corpus_bytes, neighborhood_bytes, first_fail_id
+                    FROM events
+                    ORDER BY ts ASC, id ASC;
+                    """
+                )
+            for rec in cur.fetchall():
+                rows.append(
+                    _EventRow(
+                        workspace=ws_key,
+                        id=int(rec[0]),
+                        ts=float(rec[1]),
+                        tool=str(rec[2]),
+                        mode=str(rec[3] or ""),
+                        target=str(rec[4] or ""),
+                        raw_bytes=int(rec[5] or 0),
+                        emitted_bytes=int(rec[6] or 0),
+                        exit_code=None if rec[7] is None else int(rec[7]),
+                        elapsed_ms=int(rec[8] or 0),
+                        max_lines=None if rec[9] is None else int(rec[9]),
+                        files_scanned=None if rec[10] is None else int(rec[10]),
+                        corpus_bytes=None if rec[11] is None else int(rec[11]),
+                        neighborhood_bytes=None if rec[12] is None else int(rec[12]),
+                        first_fail_id=str(rec[13] or ""),
+                    )
+                )
+        finally:
+            conn.close()
+    rows.sort(key=lambda r: (r.ts, r.workspace, r.id))
+    return rows
+
+
+def _matches_fail_prefix(pass_target: str, fail_id: str) -> bool:
+    """Return True when a narrowed pytest PASS target matches an open episode's first_fail_id."""
+    if not pass_target or not fail_id:
+        return False
+    pt = pass_target.strip().replace("\\", "/")
+    if pt.startswith("./"):
+        pt = pt[2:]
+    if pt in ("pytest (all)", ".", "*"):
+        return False
+    fi = fail_id.strip().replace("\\", "/")
+    if fi.startswith("./"):
+        fi = fi[2:]
+    if fi == pt:
+        return True
+    if fi.startswith(pt + "::"):
+        return True
+    if fi.startswith(pt.rstrip("/") + "/"):
+        return True
+    return False
+
+
+def compute_metrics(
+    db_paths: list[tuple[str, Path]],
+    *,
+    days: int = DEFAULT_DAYS,
+    window: int = DEFAULT_WINDOW,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Compute all PromptPrism v2 ROI, AST offload, recall, recovery, and runway metrics."""
+    now = float(time.time() if now_ts is None else now_ts)
+    since_ts = None if days <= 0 else (now - days * 86400.0)
+    events = _load_events(db_paths, since_ts)
+
+    bb_tests = [e for e in events if e.tool == "bb_test"]
+    bb_recalls = [e for e in events if e.tool == "bb_recall"]
+    repo_graphs = [e for e in events if e.tool == "repo_graph"]
+
+    # --- (a) Stdout Compression (Exact Net Accounting) ---
+    bb_raw_bytes = sum(e.raw_bytes for e in bb_tests)
+    bb_emitted_bytes = sum(e.emitted_bytes for e in bb_tests)
+    recall_emitted_bytes = sum(e.emitted_bytes for e in bb_recalls)
+    recall_raw_fail_bytes = sum(e.raw_bytes for e in bb_recalls)
+
+    bb_raw_tokens = sum(est_tokens(e.raw_bytes) for e in bb_tests)
+    bb_emitted_tokens = sum(est_tokens(e.emitted_bytes) for e in bb_tests)
+    recall_emitted_tokens = sum(est_tokens(e.emitted_bytes) for e in bb_recalls)
+    recall_raw_fail_tokens = sum(est_tokens(e.raw_bytes) for e in bb_recalls)
+
+    total_stdout_emitted_tokens = bb_emitted_tokens + recall_emitted_tokens
+    hard_net_saved_tokens = bb_raw_tokens - total_stdout_emitted_tokens  # Unclamped
+    stdout_compression_pct = (
+        None if bb_raw_tokens == 0 else (hard_net_saved_tokens / bb_raw_tokens) * 100.0
+    )
+
+    # --- (b) AST Offload Dividend (with 10-min dedup per workspace/mode/target) ---
+    ast_calls = len(repo_graphs)
+    ast_files_scanned_total = sum(e.files_scanned or 0 for e in repo_graphs)
+    ast_corpus_tokens = sum(est_tokens(e.corpus_bytes) for e in repo_graphs)
+    ast_emitted_tokens = sum(est_tokens(e.emitted_bytes) for e in repo_graphs)
+
+    last_ast_ts: dict[tuple[str, str, str], float] = {}
+    ast_deduped_neighborhood_tokens = 0
+    ast_dedup_skipped = 0
+    for e in repo_graphs:
+        if e.mode in ("impact", "lock_check"):
+            key = (e.workspace, e.mode, e.target)
+            prev = last_ast_ts.get(key)
+            if prev is not None and 0.0 <= (e.ts - prev) <= AST_DEDUP_WINDOW_S:
+                ast_dedup_skipped += 1
+            else:
+                ast_deduped_neighborhood_tokens += est_tokens(e.neighborhood_bytes)
+                last_ast_ts[key] = e.ts
+        # write_map logs corpus_bytes for CPU scan stats, neighborhood_bytes=0 for runway
+
+    ast_net_offload_tokens = ast_deduped_neighborhood_tokens - ast_emitted_tokens
+
+    # --- (c) Recall Health (read-time 10-min deep_recall detection) ---
+    bb_fail_runs = sum(1 for e in bb_tests if e.exit_code is not None and e.exit_code != 0)
+    recall_count = len(bb_recalls)
+    deep_recall_count = 0
+    recall_history: dict[tuple[str, str], list[tuple[float, int]]] = defaultdict(list)
+
+    for e in bb_recalls:
+        key = (e.workspace, e.target)
+        cur_max = e.max_lines or 0
+        prior = recall_history[key]
+        is_deep = any(
+            0.0 <= (e.ts - prev_ts) <= DEEP_RECALL_WINDOW_S and cur_max > prev_max
+            for prev_ts, prev_max in prior
+        )
+        if is_deep:
+            deep_recall_count += 1
+        prior.append((e.ts, cur_max))
+
+    recall_per_fail_pct = (
+        None if bb_fail_runs == 0 else (recall_count / bb_fail_runs) * 100.0
+    )
+    deep_recall_rate_pct = (
+        None if recall_count == 0 else (deep_recall_count / recall_count) * 100.0
+    )
+    slice_ratio_pct = (
+        None
+        if recall_raw_fail_tokens == 0
+        else (recall_emitted_tokens / recall_raw_fail_tokens) * 100.0
+    )
+
+    # --- (d) Quality Guardrail (Pass Rate & Episode-Based 1-Shot Recovery) ---
+    bb_total_runs = len(bb_tests)
+    bb_pass_runs = sum(1 for e in bb_tests if e.exit_code == 0)
+    pass_rate_pct = (
+        None if bb_total_runs == 0 else (bb_pass_runs / bb_total_runs) * 100.0
+    )
+
+    open_by_ws: dict[str, dict[str, _OpenEpisode]] = defaultdict(dict)
+    one_shot_recoveries = 0
+    multi_shot_recoveries = 0
+    open_episodes = 0
+
+    def _expire_stale(ws: str, cur_ts: float) -> None:
+        nonlocal open_episodes
+        active = open_by_ws[ws]
+        stale_keys = [
+            k for k, ep in active.items() if (cur_ts - ep.last_ts) > EPISODE_GAP_S
+        ]
+        for k in stale_keys:
+            active.pop(k, None)
+            open_episodes += 1
+
+    for e in bb_tests:
+        if e.exit_code is None:
+            continue
+        ws = e.workspace
+        _expire_stale(ws, e.ts)
+        active = open_by_ws[ws]
+
+        if e.exit_code != 0:
+            if e.target in active:
+                ep = active[e.target]
+                ep.fail_count += 1
+                ep.last_ts = e.ts
+                if e.first_fail_id:
+                    ep.first_fail_id = e.first_fail_id
+            else:
+                active[e.target] = _OpenEpisode(
+                    target=e.target,
+                    fail_count=1,
+                    first_fail_id=e.first_fail_id,
+                    last_ts=e.ts,
+                )
+        else:
+            # 1. Exact cmd_target resolution
+            resolved_keys: list[str] = []
+            if e.target in active:
+                resolved_keys.append(e.target)
+            # 2. Narrowed pytest PASS matching an open episode's first_fail_id prefix
+            for k, ep in list(active.items()):
+                if k in resolved_keys:
+                    continue
+                if _matches_fail_prefix(e.target, ep.first_fail_id):
+                    resolved_keys.append(k)
+            for k in resolved_keys:
+                ep = active.pop(k)
+                if ep.fail_count == 1:
+                    one_shot_recoveries += 1
+                else:
+                    multi_shot_recoveries += 1
+
+    # Remaining active episodes at end of time window stay open/unresolved
+    for active in open_by_ws.values():
+        open_episodes += len(active)
+
+    resolved_episodes = one_shot_recoveries + multi_shot_recoveries
+    one_shot_recovery_pct = (
+        None if resolved_episodes == 0 else (one_shot_recoveries / resolved_episodes) * 100.0
+    )
+
+    # --- (e) Dual 500k Window Runway ---
+    ref_window = max(1, int(window))
+    hard_runway_pct = (hard_net_saved_tokens / ref_window) * 100.0
+    effective_net_saved_tokens = hard_net_saved_tokens + ast_net_offload_tokens
+    effective_runway_pct = (effective_net_saved_tokens / ref_window) * 100.0
+
+    return {
+        "days": days,
+        "window_tokens": ref_window,
+        "workspaces_count": len(db_paths),
+        "total_events": len(events),
+        "stdout": {
+            "bb_test_runs": bb_total_runs,
+            "raw_bytes": bb_raw_bytes,
+            "emitted_bytes": bb_emitted_bytes,
+            "recall_emitted_bytes": recall_emitted_bytes,
+            "raw_tokens": bb_raw_tokens,
+            "emitted_tokens": total_stdout_emitted_tokens,
+            "bb_test_emitted_tokens": bb_emitted_tokens,
+            "recall_emitted_tokens": recall_emitted_tokens,
+            "net_saved_tokens": hard_net_saved_tokens,
+            "compression_pct": None
+            if stdout_compression_pct is None
+            else round(stdout_compression_pct, 2),
+        },
+        "ast_offload": {
+            "calls": ast_calls,
+            "files_scanned": ast_files_scanned_total,
+            "corpus_tokens": ast_corpus_tokens,
+            "deduped_neighborhood_tokens": ast_deduped_neighborhood_tokens,
+            "dedup_skipped": ast_dedup_skipped,
+            "digest_emitted_tokens": ast_emitted_tokens,
+            "net_offload_tokens": ast_net_offload_tokens,
+        },
+        "recall_health": {
+            "bb_fail_runs": bb_fail_runs,
+            "recalls": recall_count,
+            "deep_recalls": deep_recall_count,
+            "recall_per_fail_pct": None
+            if recall_per_fail_pct is None
+            else round(recall_per_fail_pct, 2),
+            "deep_recall_rate_pct": None
+            if deep_recall_rate_pct is None
+            else round(deep_recall_rate_pct, 2),
+            "raw_fail_bytes": recall_raw_fail_bytes,
+            "raw_fail_tokens": recall_raw_fail_tokens,
+            "slice_emitted_tokens": recall_emitted_tokens,
+            "avg_slice_ratio_pct": None
+            if slice_ratio_pct is None
+            else round(slice_ratio_pct, 2),
+        },
+        "quality_guardrail": {
+            "pass_runs": bb_pass_runs,
+            "total_runs": bb_total_runs,
+            "pass_rate_pct": None if pass_rate_pct is None else round(pass_rate_pct, 2),
+            "resolved_episodes": resolved_episodes,
+            "one_shot_recoveries": one_shot_recoveries,
+            "multi_shot_recoveries": multi_shot_recoveries,
+            "open_episodes": open_episodes,
+            "one_shot_recovery_pct": None
+            if one_shot_recovery_pct is None
+            else round(one_shot_recovery_pct, 2),
+        },
+        "runway": {
+            "window_tokens": ref_window,
+            "hard_measured_tokens": hard_net_saved_tokens,
+            "hard_measured_pct": round(hard_runway_pct, 2),
+            "estimated_effective_tokens": effective_net_saved_tokens,
+            "estimated_effective_pct": round(effective_runway_pct, 2),
+        },
+    }
+
+
+def _fmt_pct(val: float | None) -> str:
+    return "N/A" if val is None else f"{val:.1f}%"
+
+
+def _fmt_int(val: int) -> str:
+    return f"{val:,}"
+
+
+def _shields_escape(text: str) -> str:
+    """Escape a Shields.io static badge segment (`-` -> `--`, `_` -> `__`, URL-encode)."""
+    escaped = text.replace("-", "--").replace("_", "__")
+    return quote(escaped, safe="")
+
+
+def _shields_badge(label: str, message: str, color: str) -> str:
+    l_enc = _shields_escape(label)
+    m_enc = _shields_escape(message)
+    url = f"https://img.shields.io/badge/{l_enc}-{m_enc}-{color}?style=flat-square"
+    return f"![{label}: {message}]({url})"
+
+
+def render_terminal(metrics: dict[str, Any]) -> str:
+    s = metrics["stdout"]
+    a = metrics["ast_offload"]
+    r = metrics["recall_health"]
+    q = metrics["quality_guardrail"]
+    w = metrics["runway"]
+
+    span = "all-time" if metrics["days"] <= 0 else f"last {metrics['days']}d"
+    ws_tag = (
+        f" | {metrics['workspaces_count']} workspaces"
+        if metrics["workspaces_count"] > 1
+        else ""
+    )
+
+    ev_lbl = "event" if metrics["total_events"] == 1 else "events"
+    lines = [
+        f"PromptPrism Context ROI Scorecard ({span} | {metrics['total_events']} {ev_lbl}{ws_tag})",
+        "-" * 74,
+        (
+            f"a) Stdout Compression : raw {_fmt_int(s['raw_tokens'])} tok -> "
+            f"emitted {_fmt_int(s['emitted_tokens'])} tok "
+            f"(net {_fmt_int(s['net_saved_tokens'])} saved | {_fmt_pct(s['compression_pct'])})"
+        ),
+        (
+            f"b) AST Offload        : corpus {_fmt_int(a['corpus_tokens'])} tok off-context "
+            f"({a['calls']} calls, {a['dedup_skipped']} deduped) | "
+            f"1-hop {_fmt_int(a['deduped_neighborhood_tokens'])} tok -> "
+            f"digest {_fmt_int(a['digest_emitted_tokens'])} tok"
+        ),
+        (
+            f"c) Recall Health      : {r['bb_fail_runs']} fails | {r['recalls']} --show recalls "
+            f"({_fmt_pct(r['recall_per_fail_pct'])}) | "
+            f"deep_recall {r['deep_recalls']} ({_fmt_pct(r['deep_recall_rate_pct'])}) | "
+            f"slice ratio {_fmt_pct(r['avg_slice_ratio_pct'])}"
+        ),
+        (
+            f"d) Quality Guardrail  : pass {q['pass_runs']}/{q['total_runs']} "
+            f"({_fmt_pct(q['pass_rate_pct'])}) | "
+            f"1-shot recovery {q['one_shot_recoveries']}/{q['resolved_episodes']} "
+            f"({_fmt_pct(q['one_shot_recovery_pct'])}) | open episodes: {q['open_episodes']}"
+        ),
+        (
+            f"e) {_fmt_int(w['window_tokens'])} Runway     : "
+            f"Hard Measured {_fmt_int(w['hard_measured_tokens'])} tok ({w['hard_measured_pct']:.2f}%) | "
+            f"Est. Effective {_fmt_int(w['estimated_effective_tokens'])} tok ({w['estimated_effective_pct']:.2f}%)"
+        ),
+    ]
+    return "\n".join(lines)
+
+
+def render_markdown(metrics: dict[str, Any]) -> str:
+    """Render aggregate-only Markdown benchmark table + 3 Shields.io badges (no file paths)."""
+    s = metrics["stdout"]
+    a = metrics["ast_offload"]
+    r = metrics["recall_health"]
+    q = metrics["quality_guardrail"]
+    w = metrics["runway"]
+
+    comp = s["compression_pct"]
+    if comp is None:
+        comp_msg, comp_color = "N/A", "lightgrey"
+    elif comp >= 85.0:
+        comp_msg, comp_color = f"{comp:.1f}%", "10b981"
+    elif comp >= 50.0:
+        comp_msg, comp_color = f"{comp:.1f}%", "f59e0b"
+    else:
+        comp_msg, comp_color = f"{comp:.1f}%", "ef4444"
+
+    if s["bb_test_runs"] == 0 and r["recalls"] == 0:
+        runway_msg, runway_color = "N/A", "lightgrey"
+    else:
+        hp = w["hard_measured_pct"]
+        runway_msg = f"{hp:.2f}%" if abs(hp) < 1.0 else f"{hp:.1f}%"
+        runway_color = "38bdf8" if w["hard_measured_tokens"] >= 0 else "ef4444"
+
+    dr = r["deep_recall_rate_pct"]
+    if dr is None:
+        dr_msg, dr_color = "N/A", "lightgrey"
+    elif dr <= 15.0:
+        dr_msg, dr_color = f"{dr:.1f}%", "10b981"
+    elif dr <= 35.0:
+        dr_msg, dr_color = f"{dr:.1f}%", "f59e0b"
+    else:
+        dr_msg, dr_color = f"{dr:.1f}%", "ef4444"
+
+    badges = " ".join(
+        [
+            _shields_badge("Stdout Compression", comp_msg, comp_color),
+            _shields_badge("Hard Runway Preserved", runway_msg, runway_color),
+            _shields_badge("Deep Recall Rate", dr_msg, dr_color),
+        ]
+    )
+
+    span = "all-time" if metrics["days"] <= 0 else f"last {metrics['days']}d"
+    ev_lbl = "event" if metrics["total_events"] == 1 else "events"
+    lines = [
+        badges,
+        "",
+        "| Metric | Value | Detail |",
+        "|---|---|---|",
+        (
+            f"| **Stdout Compression** | `{_fmt_pct(comp)}` | "
+            f"`{_fmt_int(s['raw_tokens'])}` raw → `{_fmt_int(s['emitted_tokens'])}` emitted "
+            f"(`{_fmt_int(s['net_saved_tokens'])}` net tokens saved) |"
+        ),
+        (
+            f"| **AST Offload Dividend** | `{_fmt_int(a['net_offload_tokens'])}` net tok | "
+            f"`{_fmt_int(a['corpus_tokens'])}` corpus off-context; "
+            f"`{_fmt_int(a['deduped_neighborhood_tokens'])}` deduped 1-hop → "
+            f"`{_fmt_int(a['digest_emitted_tokens'])}` digest ({a['calls']} calls) |"
+        ),
+        (
+            f"| **Recall Health** | `{_fmt_pct(dr)}` deep recall | "
+            f"`{r['recalls']}` `--show` recalls / `{r['bb_fail_runs']}` fails "
+            f"(`{r['deep_recalls']}` deep; avg slice `{_fmt_pct(r['avg_slice_ratio_pct'])}`) |"
+        ),
+        (
+            f"| **Quality Guardrail** | `{_fmt_pct(q['pass_rate_pct'])}` pass | "
+            f"1-shot recovery `{q['one_shot_recoveries']}/{q['resolved_episodes']}` "
+            f"(`{_fmt_pct(q['one_shot_recovery_pct'])}`); open episodes: `{q['open_episodes']}` |"
+        ),
+        (
+            f"| **Hard Measured Runway** | `{w['hard_measured_pct']:.2f}%` | "
+            f"`{_fmt_int(w['hard_measured_tokens'])}` net stdout tokens / `{_fmt_int(w['window_tokens'])}` window |"
+        ),
+        (
+            f"| **Estimated Effective Runway** | `{w['estimated_effective_pct']:.2f}%` | "
+            f"`{_fmt_int(w['estimated_effective_tokens'])}` hard + capped 1-hop AST tokens / `{_fmt_int(w['window_tokens'])}` window |"
+        ),
+        "",
+        f"<sub>PromptPrism v2 telemetry · {span} · {metrics['total_events']} {ev_lbl} · {metrics['workspaces_count']} workspace(s) · aggregate-only (zero file paths)</sub>",
+    ]
+    return "\n".join(lines)
+
+
+def reset_ledger(db_path: Path) -> int:
+    if not db_path.is_file():
+        return 0
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        _ensure_schema_in_tx(conn)
+        cur = conn.execute("DELETE FROM events;")
+        deleted = cur.rowcount if cur.rowcount is not None else 0
+        conn.execute("COMMIT;")
+        return deleted
+    finally:
+        conn.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="prism_gain.py",
+        description="PromptPrism v2 Context ROI & Recall Telemetry Scorecard.",
+    )
+    parser.add_argument(
+        "--root",
+        default=".",
+        help="Workspace root directory containing .blackbox/prism_metrics.db (default: .).",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="Explicit SQLite ledger path (overrides --root).",
+    )
+    parser.add_argument(
+        "--roots",
+        nargs="+",
+        default=None,
+        help="Multiple workspace root directories to aggregate into one rollup scorecard.",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=DEFAULT_DAYS,
+        help=f"Lookback window in days (default: {DEFAULT_DAYS}; 0 = all-time).",
+    )
+    parser.add_argument(
+        "--window",
+        type=int,
+        default=DEFAULT_WINDOW,
+        help=f"Reference context window in tokens (default: {DEFAULT_WINDOW}).",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Output aggregate-only Markdown benchmark table + Shields.io badges.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON metrics.",
+    )
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Clear all events from the target SQLite ledger (requires --yes).",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm destructive --reset operation.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.reset:
+        if not args.yes:
+            print("Refusing to reset telemetry ledger without --yes.", file=sys.stderr)
+            return 2
+        if args.roots:
+            total_del = 0
+            for r in args.roots:
+                total_del += reset_ledger(default_db_path(Path(r)))
+            print(f"Reset {len(args.roots)} ledger(s): deleted {total_del} event(s).")
+            return 0
+        target_db = Path(args.db).resolve() if args.db else default_db_path(Path(args.root))
+        deleted = reset_ledger(target_db)
+        print(f"Reset {target_db.as_posix()}: deleted {deleted} event(s).")
+        return 0
+
+    if args.roots:
+        db_paths = [
+            (str(Path(r).resolve()), default_db_path(Path(r))) for r in args.roots
+        ]
+    elif args.db:
+        p = Path(args.db).resolve()
+        db_paths = [(str(p), p)]
+    else:
+        r = Path(args.root).resolve()
+        db_paths = [(str(r), default_db_path(r))]
+
+    metrics = compute_metrics(db_paths, days=args.days, window=args.window)
+
+    if args.json:
+        print(json.dumps(metrics, indent=2))
+    elif args.markdown:
+        print(render_markdown(metrics))
+    else:
+        print(render_terminal(metrics))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
