@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "_guide": "Declare cross-language, IPC, binary/buffer, schema, or CLI edges invisible to Python AST imports. Loaded by scripts/repo_graph.py.",
+  "_example": {
+    "source": "backend/api/schema.py",
+    "target": "frontend/src/types/api.ts",
+    "kind": "wire_contract",
+    "contract": "JSON keys: id, status, updated_at (ISO-8601 UTC)",
+    "bidirectional": true,
+    "symbols": ["OrderPayload"]
+  },
+  "couplings": []
+}

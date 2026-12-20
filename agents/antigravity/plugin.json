@@ -1,11 +1,12 @@
 {
   "name": "prompt-prism",
   "displayName": "PromptPrism",
-  "description": "Read-only Codebase-Grounded Reality Compiler that refracts raw human prompts into verified directives with disjoint file locks, Top-4 Bug Pre-Flight, a 10x Leap Check, and Mode 2b Visual Sign-Off.",
-  "version": "1.0.0",
+  "description": "PromptPrism v2: Read-only Codebase-Grounded Reality Compiler & Falsification Ratchet with AST blast-radius/lock checks, silent-pass blackbox testing, scout-medic triage, and HITL /baton handoff.",
+  "version": "2.0.0",
   "suggestedPrompts": [
     "Run PromptPrism (prompt-prism) on my high-level goal, agree on the sharpest plan, and show me the summary before coding",
-    "Ask PromptPrism (prompt-prism) for a Mode 1 Pre-Code Crucible + 10x Leap Check before splitting this multi-file refactor",
+    "Ask PromptPrism (prompt-prism) for a Mode 1 Pre-Code Crucible + repo_graph.py lock-check before splitting this multi-file refactor",
+    "Run /baton before /compact to freeze decisions, graveyard traps, and @HITL_OVERRIDE state",
     "Send the latest QA screenshot to warm PromptPrism (prompt-prism) for a Mode 2b Visual Eyeball Sign-Off before committing"
   ]
 }

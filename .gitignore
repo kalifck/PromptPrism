@@ -7,3 +7,5 @@ Desktop.ini
 *.tmp
 node_modules/
 __pycache__/
+.blackbox/
+.pytest_cache/
