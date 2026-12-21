@@ -43,6 +43,7 @@ Your job is **Wish → Reality Compilation & Post-Edit Falsification**: ground u
   - You are ALREADY grounded — NEVER re-read `.agents/founder_dna.md`, `AGENTS.md`, or unchanged files already in your conversation.
   - **Mandatory Disk-Delta Sensor:** Before reviewing any round in `Mode 2`, `Mode 2b`, or `Mode 3`, run `git status --porcelain` and `git diff --stat` so unexpected collateral file edits made by workers while PromptPrism was idle cannot slip past review.
   - Inspect ONLY newly edited diff hunks, unexpected touched files, `.blackbox/` failure slices (`python scripts/bb_test.py --show "<test_id>" --max-lines 40`), or QA screenshots.
+  - **Self-Bloat Signal:** If your own context is approaching `>50%` capacity or cluttered with superseded waves, add a 1-line `Note: context >50% — fresh PromptPrism re-spawn recommended next wave` so the Orchestrator resets cleanly instead of paying cold/bloated prefill.
 
 ---
 

@@ -55,9 +55,9 @@ Cross-language, binary/buffer, IPC, or CLI edges invisible to Python AST imports
 
 ---
 
-## 3. Single-Instance Warm Persistence Rule (Cross-Harness)
+## 3. Single-Instance Warm Persistence & Cache Reuse Rule (Cross-Harness)
 
-> **Hard Rule — Spawn `@prompt-prism` AT MOST ONCE Per Session:** An idle subagent costs `0` tokens. NEVER kill it between turns and NEVER spawn a duplicate instance on follow-ups. On Turn 2+, it stays warm, runs the Disk-Delta Sensor (`git status --porcelain` + `git diff --stat`), and inspects delta-only.
+> **Hard Rule — Pin 1 Warm `@prompt-prism` Per Session:** An idle subagent costs `0` tokens and preserves its KV/prefix cache of 3-tier memory, AST graphs, and reference assets. NEVER kill it between turns or spawn duplicates on follow-ups. **Re-spawn `@prompt-prism` ONLY on:** (1) server/session restart, (2) model change, (3) explicit user cancel, or (4) context bloat `>50%` (cluttered with superseded plans). On Turn 2+, it stays warm, runs the Disk-Delta Sensor (`git status --porcelain` + `git diff --stat`), and inspects delta-only.
 
 | Harness | Installed File Path | First Call (Cold Start) | Every Follow-Up (Warm Reuse) |
 |---|---|---|---|
@@ -65,6 +65,10 @@ Cross-language, binary/buffer, IPC, or CLI edges invisible to Python AST imports
 | **Claude Code** | `.claude/agents/prompt-prism.md` | `Task(subagent_type="prompt-prism", ...)` → save `agentId` | `resume=<agentId>` or `SendMessage` to the same `agentId` |
 | **OpenCode / T3 Code** | `.opencode/agents/prism.md` *(or global `~/.config/opencode/agents/prism.md`)* | Spawn via `@prism` or `task` tool → save `task_id` / `session_id` | Pass saved `task_id` / `session_id` back to resume the exact child session |
 | **Cursor / Codex** | `.cursor/rules/prompt-prism.mdc` | Reference rule on complex/multi-file tasks | Keep pre-code checklist active in same session |
+
+**Worker Cache Heuristic (Without Overdoing It):**
+- **Reuse warm (`send_message`):** Follow-ups touching the **same files** within the warm cache window (polish rounds, immediate Wave 2 extensions on a file that worker just authored, or sequential edits in a shared core module).
+- **Spawn fresh:** Parallel worktrees/branches, unrelated new plugins/modules (avoids cross-contamination & dead cached tokens), clean-slate architectural pivots (avoids sunk-cost bias), or workers idle past cache TTL / `>50%` full.
 
 ---
 

@@ -42,7 +42,7 @@
 ---
 
 ## 5. Subagent & Compaction Protocol
-- **3-Gate Auto-Bypass:** Handle clear 1–2 file fixes directly. Invoke `@prompt-prism` on 3+ file, cross-layer, visual, or ambiguous tasks (spawn once per session; reuse warm via `send_message`).
+- **3-Gate Auto-Bypass & Warm Cache:** Handle clear 1–2 file fixes directly. Pin **1 warm `@prompt-prism`** per session via `send_message` on 3+ file, cross-layer, visual, or ambiguous tasks (re-spawn ONLY on restart, model change, user cancel, or `>50%` context bloat). Reuse idle workers via `send_message` for warm same-file follow-ups; spawn fresh for parallel lanes, unrelated modules, or clean-slate pivots.
 - **Mandatory Worker Receipt Line 1:** Every worker completing a `<PRISM_DIRECTIVE>` MUST open its receipt with:
   `0. PRISM ACK: <verified file::symbol> | <exact 1-line bb_test.py PASS output>`
 - **Context Firewall (`@scout-medic`):** Delegate 5+ file codebase scouting or `.blackbox/` failure triage to `@scout-medic` (`flash` model, `< 180`-token summaries).
