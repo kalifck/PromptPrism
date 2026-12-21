@@ -206,3 +206,44 @@ def test_write_map_schema_and_byte_cap(tmp_path: Path) -> None:
     assert "core/schema.py" in text
     assert "plugins/*` (10 modules -> canary: `plugins/p01.py`)" in text
     assert "web/types.ts" in text
+
+
+def test_strict_git_tracked_scope_ignores_untracked_and_oversized_blobs(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    _write(tmp_path / "core" / "app.py", "def run() -> int:\n    return 1\n")
+    _write(tmp_path / "scratch" / "untracked_vendor.py", "from core.app import run\n")
+    _write(tmp_path / "my_venv_311" / "pkg.py", "from core.app import run\n")
+    _write(tmp_path / "giant_blob.py", "DATA = '" + ("x" * (520 * 1024)) + "'\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "core/app.py", "giant_blob.py"],
+        check=True,
+        capture_output=True,
+    )
+
+    proc = _run_graph(tmp_path, "--impact", "core/app.py")
+    assert proc.returncode == 0, proc.stderr
+    assert "untracked_vendor.py" not in proc.stdout
+    assert "my_venv_311" not in proc.stdout
+
+    cache = json.loads((tmp_path / ".blackbox" / "graph_cache.json").read_text(encoding="utf-8"))
+    assert list(cache["files"].keys()) == ["core/app.py"]
+
+
+def test_fallback_os_walk_excludes_venvs_vendor_and_oversized_blobs(tmp_path: Path) -> None:
+    _write(tmp_path / "app.py", "def main() -> None:\n    pass\n")
+    for bad_dir in (
+        "custom_venv_312",
+        "lib/site-packages",
+        "node_modules/pkg",
+        "build/lib",
+        "dist",
+        "__pycache__",
+        ".blackbox",
+    ):
+        _write(tmp_path / bad_dir / "noise.py", "import app\n")
+    _write(tmp_path / "oversized.py", "BLOB = '" + ("a" * (520 * 1024)) + "'\n")
+
+    proc = _run_graph(tmp_path, "--impact", "app.py")
+    assert proc.returncode == 0, proc.stderr
+    cache = json.loads((tmp_path / ".blackbox" / "graph_cache.json").read_text(encoding="utf-8"))
+    assert list(cache["files"].keys()) == ["app.py"]

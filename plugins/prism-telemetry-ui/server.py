@@ -109,15 +109,45 @@ def _format_plain_summary(metrics: dict[str, Any]) -> str:
     def pct(v: Any) -> str:
         return "N/A" if v is None else f"{float(v):.1f}%"
 
+    def runway_fmt(v: Any) -> str:
+        num = float(v or 0.0)
+        return f"{num / 100.0:.1f}x window" if abs(num) > 100.0 else f"{num:.2f}%"
+
+    avg_emitted = s.get("avg_emitted_tokens_per_run")
+    if avg_emitted is None:
+        avg_str = "N/A"
+    else:
+        avg_f = float(avg_emitted)
+        avg_str = (
+            f"~{int(round(avg_f)):,}"
+            if (avg_f >= 10.0 or avg_f.is_integer())
+            else f"~{avg_f:.1f}"
+        )
+    eff_lbl = f"{avg_str} tok/run emitted · {pct(s.get('compression_pct'))} CLI noise blocked"
+
+    groups = s.get("kind_groups") or {}
+    t_grp = groups.get("test") or {}
+    c_grp = groups.get("check_build_diff") or {}
+    t_runs = int(t_grp.get("runs", 0))
+    c_runs = int(c_grp.get("runs", 0))
+    t_saved = int(t_grp.get("net_saved_tokens", 0))
+    c_saved = int(c_grp.get("net_saved_tokens", 0))
+    kind_line = (
+        f"test: {t_runs} run{'s' if t_runs != 1 else ''} ({t_saved:,} tok, {pct(t_grp.get('compression_pct'))}) | "
+        f"check/build/diff: {c_runs} run{'s' if c_runs != 1 else ''} ({c_saved:,} tok, {pct(c_grp.get('compression_pct'))})"
+    )
+
     span = "all-time" if metrics["days"] <= 0 else f"last {metrics['days']}d"
     ev_lbl = "event" if metrics["total_events"] == 1 else "events"
+    dedup_val = a.get("files_deduped", a.get("dedup_skipped", 0))
     return "\n".join(
         [
             f"PromptPrism Context ROI ({span} | {metrics['total_events']} {ev_lbl} | {metrics['workspaces_count']} workspace(s))",
-            f"- Hard Measured Runway ({w['window_tokens']:,}): {w['hard_measured_tokens']:,} tok ({w['hard_measured_pct']:.2f}%)",
-            f"- Est. Effective Runway ({w['window_tokens']:,}): {w['estimated_effective_tokens']:,} tok ({w['estimated_effective_pct']:.2f}%)",
+            f"- Hard Measured Runway ({w['window_tokens']:,}): {w['hard_measured_tokens']:,} tok ({runway_fmt(w['hard_measured_pct'])}) | {eff_lbl}",
+            f"  Breakdown: {kind_line}",
+            f"- Est. Effective Runway ({w['window_tokens']:,}): {w['estimated_effective_tokens']:,} tok ({runway_fmt(w['estimated_effective_pct'])})",
             f"- Stdout Compression: {pct(s['compression_pct'])} ({s['raw_tokens']:,} raw -> {s['emitted_tokens']:,} emitted; net {s['net_saved_tokens']:,} saved)",
-            f"- AST Offload Dividend: {a['net_offload_tokens']:,} net tok ({a['corpus_tokens']:,} corpus off-context; {a['calls']} calls, {a['dedup_skipped']} deduped)",
+            f"- AST Offload Dividend: {a['net_offload_tokens']:,} net tok ({a['corpus_tokens']:,} corpus off-context; {a['calls']} calls, {dedup_val} file-hits deduped)",
             f"- Recall Health: deep_recall {pct(r['deep_recall_rate_pct'])} ({r['deep_recalls']}/{r['recalls']} recalls across {r['bb_fail_runs']} fails)",
             f"- Quality Guardrail: pass {pct(q['pass_rate_pct'])} ({q['pass_runs']}/{q['total_runs']}) | 1-shot recovery {pct(q['one_shot_recovery_pct'])} ({q['one_shot_recoveries']}/{q['resolved_episodes']}; open: {q['open_episodes']})",
         ]

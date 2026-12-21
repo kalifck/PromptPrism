@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""PromptPrism v2 — Silent-Pass Blackbox Test Wrapper (stdlib only).
+"""PromptPrism v2 — Multi-Kind Silent-Pass Blackbox Verification Wrapper (stdlib only).
 
-Runs pytest (or a custom `--cmd` / `.agents/bb_test.json` command), archives full raw
-output into `.blackbox/latest_raw.log` and structured failures into `.blackbox/latest_fail.json`,
-and enforces a strict minimal stdout contract:
-- Exit code 0 -> strictly 1 line: `PASS [<summary> | <elapsed>s]`
-- Non-zero exit -> strictly <= 3 lines:
-    NO PASS [<failed_count> failed | <elapsed>s]
-    First fail: <test_id> -> <1-line error> (@ <file>:<line>)
-    Slice: python scripts/bb_test.py --show "<test_id>" --max-lines 40
-- `--show <id_substring> [--max-lines 40]` -> prints only the matching failure slice.
+Runs pytest (default `kind="test"`), typecheck/lint/build/cmd runners, or smart-collapsing
+`git diff` (`--kind diff`), archives full raw output into `.blackbox/latest_raw.log` and
+structured indexed failures into `.blackbox/latest_fail.json`, and enforces a minimal
+stdout contract:
+- Test exit code 0 -> strictly 1 line: `PASS [<summary> | <elapsed>s]`
+- Non-test exit code 0 -> strictly 1 line: `PASS [<kind> | <summary> | <elapsed>s]`
+- Non-zero exit -> strictly <= 3 lines (+ optional <= 12-line Strike-2 auto-slice on
+  consecutive un-recalled identical failure within 30 minutes):
+    NO PASS [<failed_count> failed | <elapsed>s]              (test)
+    NO PASS [<kind> | <failed_count> failed | <elapsed>s]     (typecheck|lint|build|cmd)
+    First fail: <id> -> <1-line error> (@ <file>:<line>)
+    Slice: python scripts/bb_test.py --show 1 --max-lines 40
+- `--kind diff` -> emits normal source diffs under byte cap and collapses lockfiles,
+  snapshots, minified/bundled artifacts, over-cap files, and >2,000-char-line files into
+  1-line `[COLLAPSED #<idx>] ... -> Slice: python scripts/bb_test.py --show <idx> --max-lines 40`.
+- `--show <index_or_substring> [--max-lines 40]` -> prints only the matching failure/diff slice.
 """
 
 from __future__ import annotations
@@ -25,14 +32,87 @@ import time
 from typing import Any
 
 DEFAULT_MAX_LINES = 40
+DEFAULT_DIFF_CAP_BYTES = 12_000
+DEFAULT_DIFF_MAX_LINE_CHARS = 2_000
+STRIKE2_WINDOW_S = 1800.0
+STRIKE2_TAIL_LINES = 10
 
+VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd")
+
+COLLAPSE_LOCKFILE_NAMES = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "cargo.lock",
+        "uv.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "pipfile.lock",
+        "bun.lock",
+        "bun.lockb",
+        "pdm.lock",
+        "flake.lock",
+        "go.sum",
+        "packages.lock.json",
+        "pubspec.lock",
+        "mix.lock",
+        "podfile.lock",
+        "package.resolved",
+    }
+)
+COLLAPSE_BUNDLED_NAMES = frozenset({"bundle.js", "bundle.css"})
+COLLAPSE_SUFFIXES = (
+    ".lock",
+    ".snap",
+    ".snap.new",
+    ".snapshot",
+    ".min.js",
+    ".min.css",
+    ".min.mjs",
+    ".bundle.js",
+    ".bundle.css",
+    ".js.map",
+    ".css.map",
+)
+
+RE_ANSI = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
 RE_SECTION_HEADER = re.compile(r"^_{3,}\s+(.+?)\s+_{3,}$")
-RE_SUMMARY_FAIL = re.compile(r"^(FAILED|ERROR)\s+(\S+?)(?:\s+-\s+(.*))?$")
+RE_SUMMARY_FAIL = re.compile(
+    r"^(FAILED|ERROR)\s+([^\s\[]+(?:\[[^\]]*\])?|\S+)(?:\s+-\s+(.*))?$"
+)
 RE_PYTEST_STATS = re.compile(
     r"=+\s+((?:\d+\s+(?:failed|passed|skipped|xfailed|xpassed|error|errors|deselected|warnings?)(?:,\s*)?)+)\s+in\s+[0-9.]+s"
 )
 RE_FILE_LINE_PYTEST = re.compile(r"^([^\s:][^:\n]*\.py):(\d+):(?:\s*(.*))?$")
 RE_FILE_LINE_TB = re.compile(r'File "([^"]+)", line (\d+)')
+RE_DIAG_COLON = re.compile(
+    r"^\s*(?:-->\s+)?"
+    r"(?P<file>(?:[A-Za-z]:[\\/])?[^:\r\n]+?)"
+    r":(?P<line>\d+)(?::(?P<col>\d+))?"
+    r"(?:(?::|\s+-)\s*(?P<msg>.*)|\s*)$"
+)
+RE_DIAG_PAREN = re.compile(
+    r"^\s*"
+    r"(?P<file>(?:[A-Za-z]:[\\/])?[^():\r\n]+?)"
+    r"\((?P<line>\d+)(?:,\s*(?P<col>\d+))?\)"
+    r"\s*:\s*(?P<msg>.*)$"
+)
+RE_DIFF_GIT_HDR = re.compile(
+    r'^diff --git (?:"a/([^"]+)"|a/(\S+)) (?:"b/([^"]+)"|b/(\S+))$'
+)
+RE_SUCCESS_SUMMARY = re.compile(
+    r"^(?:Success:.*|All checks passed!?|Found 0 errors.*|0 errors.*)$",
+    re.IGNORECASE,
+)
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI CSI/OSC escape sequences."""
+    return RE_ANSI.sub("", text)
 
 
 def _clean_single_line(text: str, max_len: int = 120) -> str:
@@ -40,6 +120,12 @@ def _clean_single_line(text: str, max_len: int = 120) -> str:
     if len(single) > max_len:
         return single[: max_len - 3] + "..."
     return single
+
+
+def _index_failures(failures: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for idx, item in enumerate(failures, start=1):
+        item["index"] = idx
+    return failures
 
 
 def _extract_location(block_lines: list[str], fallback_id: str) -> tuple[str, int]:
@@ -72,9 +158,37 @@ def _extract_error_line(block_lines: list[str], fallback: str = "") -> str:
     return _clean_single_line(fallback or "test failed")
 
 
+def _looks_like_path(raw: str) -> bool:
+    """Return True if `raw` plausibly represents a file path (Windows drive-letter safe)."""
+    s = raw.strip().strip('"').strip("'")
+    if not s or "://" in s:
+        return False
+    if any(ch in s for ch in ("<", ">", "|", "*", "?", "\t")):
+        return False
+    if s.startswith("-"):
+        return False
+    has_drive = len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\")
+    if " " in s:
+        # Allow spaces only in explicit absolute/relative paths without prose operators.
+        if not (has_drive or s.startswith(("/", "./", "../", ".\\", "..\\"))):
+            return False
+        if " = " in s or " -> " in s:
+            return False
+    norm = s.replace("\\", "/")
+    if "/" in norm:
+        tail = norm.rsplit("/", 1)[-1]
+        return bool(tail) and not tail.isdigit()
+    # Bare filename must carry a realistic file extension (e.g. app.py, main.ts).
+    if "." not in norm or norm.startswith(".") or norm.endswith("."):
+        return False
+    stem, ext = norm.rsplit(".", 1)
+    return bool(stem) and 1 <= len(ext) <= 12 and ext.isalnum() and not ext.isdigit()
+
+
 def parse_test_output(raw_output: str, exit_code: int) -> dict[str, Any]:
-    """Parse pytest (or generic runner) output into summary + structured failures."""
-    lines = raw_output.splitlines()
+    """Parse pytest (or generic runner) output into summary + indexed structured failures."""
+    clean_output = strip_ansi(raw_output)
+    lines = clean_output.splitlines()
 
     # 1. Extract summary counts from pytest footer if present.
     summary = ""
@@ -190,10 +304,11 @@ def parse_test_output(raw_output: str, exit_code: int) -> dict[str, Any]:
                 "file": fpath,
                 "line": lineno,
                 "error": err,
-                "traceback": raw_output.rstrip(),
+                "traceback": clean_output.rstrip(),
             }
         )
 
+    _index_failures(failures)
     return {
         "summary": summary,
         "failed_count": len(failures),
@@ -201,16 +316,445 @@ def parse_test_output(raw_output: str, exit_code: int) -> dict[str, Any]:
     }
 
 
-def _load_configured_cmd(root: Path) -> str | None:
+def _match_diagnostic_line(line: str) -> tuple[str, int, int | None, str] | None:
+    """Match generic `file:line(:col)` or `file(line,col)` diagnostic lines."""
+    for pattern in (RE_DIAG_PAREN, RE_DIAG_COLON):
+        m = pattern.match(line)
+        if not m:
+            continue
+        raw_file = m.group("file").strip().strip('"').strip("'")
+        if not _looks_like_path(raw_file):
+            continue
+        fpath = raw_file.replace("\\", "/")
+        lineno = int(m.group("line"))
+        col_str = m.group("col")
+        col = int(col_str) if col_str is not None else None
+        msg = (m.group("msg") or "").strip()
+        return (fpath, lineno, col, msg)
+    return None
+
+
+def parse_generic_diagnostics(raw_output: str, exit_code: int) -> dict[str, Any]:
+    """Parse `typecheck|lint|build|cmd` output into summary + indexed diagnostic failures."""
+    clean_output = strip_ansi(raw_output)
+    lines = clean_output.splitlines()
+
+    if exit_code == 0:
+        summary = "ok"
+        for ln in reversed(lines):
+            s = ln.strip()
+            if s and RE_SUCCESS_SUMMARY.match(s):
+                summary = _clean_single_line(s, 72)
+                break
+        return {"summary": summary, "failed_count": 0, "failures": []}
+
+    diagnostics: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    cur_lines: list[str] = []
+
+    for i, ln in enumerate(lines):
+        parsed_diag = _match_diagnostic_line(ln)
+        if parsed_diag is not None:
+            fpath, lineno, col, msg = parsed_diag
+            # Attach trailing mypy/compiler `note:` lines to the current diagnostic.
+            if cur is not None and msg.lower().startswith("note:"):
+                cur_lines.append(ln)
+                continue
+            if cur is not None:
+                cur["traceback"] = "\n".join(cur_lines).rstrip()
+                diagnostics.append(cur)
+
+            diag_id = f"{fpath}:{lineno}:{col}" if col is not None else f"{fpath}:{lineno}"
+            err_msg = msg
+            block_start: list[str] = [ln]
+            # Rustc-style `error[...]: msg` followed by `--> file:line:col`
+            if not err_msg and i > 0:
+                prev_ln = lines[i - 1].strip()
+                if prev_ln.lower().startswith(("error", "warning")):
+                    err_msg = prev_ln
+                    block_start = [lines[i - 1], ln]
+
+            cur = {
+                "test_id": diag_id,
+                "file": fpath,
+                "line": lineno,
+                "error": _clean_single_line(err_msg or f"exit code {exit_code}"),
+                "traceback": "",
+            }
+            if col is not None:
+                cur["col"] = col
+            cur_lines = block_start
+        elif cur is not None:
+            cur_lines.append(ln)
+
+    if cur is not None:
+        cur["traceback"] = "\n".join(cur_lines).rstrip()
+        diagnostics.append(cur)
+
+    if not diagnostics:
+        fpath, lineno = _extract_location(lines, "command")
+        err = _extract_error_line(lines, fallback=f"exit code {exit_code}")
+        diagnostics.append(
+            {
+                "test_id": "command_failure",
+                "file": fpath,
+                "line": lineno,
+                "error": err,
+                "traceback": clean_output.rstrip(),
+            }
+        )
+
+    _index_failures(diagnostics)
+    return {
+        "summary": f"{len(diagnostics)} failed",
+        "failed_count": len(diagnostics),
+        "failures": diagnostics,
+    }
+
+
+def _strip_diff_prefix(token: str, prefix: str) -> str:
+    cleaned = token.strip().split("\t", 1)[0].strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1]
+    cleaned = cleaned.replace("\\", "/")
+    if cleaned.startswith(prefix):
+        return cleaned[len(prefix) :]
+    if cleaned.startswith(("a/", "b/")):
+        return cleaned[2:]
+    return cleaned
+
+
+def _extract_diff_path(section_lines: list[str]) -> str:
+    for ln in section_lines[1:12]:
+        if ln.startswith("+++ ") and not ln.startswith("+++ /dev/null"):
+            return _strip_diff_prefix(ln[4:], "b/")
+    for ln in section_lines[1:12]:
+        if ln.startswith("--- ") and not ln.startswith("--- /dev/null"):
+            return _strip_diff_prefix(ln[4:], "a/")
+    if section_lines:
+        m = RE_DIFF_GIT_HDR.match(section_lines[0])
+        if m:
+            raw_b = m.group(3) or m.group(4) or m.group(1) or m.group(2) or "unknown"
+            return raw_b.replace("\\", "/")
+        parts = section_lines[0].split()
+        if parts:
+            return _strip_diff_prefix(parts[-1], "b/")
+    return "unknown"
+
+
+def _should_collapse_diff_file(
+    path: str,
+    section_lines: list[str],
+    section_bytes: int,
+    diff_cap: int,
+    max_line_chars: int = DEFAULT_DIFF_MAX_LINE_CHARS,
+) -> bool:
+    norm = path.replace("\\", "/").lower()
+    basename = norm.rsplit("/", 1)[-1]
+    if basename in COLLAPSE_LOCKFILE_NAMES or basename in COLLAPSE_BUNDLED_NAMES:
+        return True
+    if norm.endswith(COLLAPSE_SUFFIXES):
+        return True
+    if norm.endswith("/ui/dashboard.html") or norm == "ui/dashboard.html":
+        return True
+    if section_bytes > diff_cap:
+        return True
+    if any(len(ln) > max_line_chars for ln in section_lines):
+        return True
+    if any(ln.startswith("GIT binary patch") for ln in section_lines):
+        return True
+    return False
+
+
+def process_diff_output(
+    raw_output: str,
+    *,
+    diff_cap: int = DEFAULT_DIFF_CAP_BYTES,
+    max_line_chars: int = DEFAULT_DIFF_MAX_LINE_CHARS,
+) -> dict[str, Any]:
+    """Split `git diff` by file, keeping normal diffs verbatim and collapsing heavy artifacts."""
+    lines = raw_output.splitlines()
+    preamble: list[str] = []
+    sections: list[list[str]] = []
+    cur_section: list[str] | None = None
+
+    for ln in lines:
+        if ln.startswith("diff --git "):
+            if cur_section is not None:
+                sections.append(cur_section)
+            cur_section = [ln]
+        elif cur_section is not None:
+            cur_section.append(ln)
+        else:
+            preamble.append(ln)
+    if cur_section is not None:
+        sections.append(cur_section)
+
+    out_parts: list[str] = []
+    collapsed_failures: list[dict[str, Any]] = []
+
+    if not sections:
+        clean_text = raw_output.strip()
+        if not clean_text:
+            return {
+                "is_empty": True,
+                "has_sections": False,
+                "total_files": 0,
+                "collapsed_count": 0,
+                "emitted": "",
+                "failures": [],
+                "summary": "0 files changed",
+            }
+        raw_bytes = len(raw_output.encode("utf-8"))
+        if raw_bytes > diff_cap or any(len(ln) > max_line_chars for ln in lines):
+            idx = 1
+            collapsed_line = (
+                f"[COLLAPSED #{idx}] diff_output (0 hunks, +0/-0, {raw_bytes} B) "
+                f"-> Slice: python scripts/bb_test.py --show {idx} --max-lines {DEFAULT_MAX_LINES}"
+            )
+            collapsed_failures.append(
+                {
+                    "index": idx,
+                    "test_id": "diff_output",
+                    "file": "diff_output",
+                    "line": 0,
+                    "error": f"collapsed diff (0 hunks, +0/-0, {raw_bytes} B)",
+                    "summary": collapsed_line,
+                    "traceback": raw_output.rstrip(),
+                }
+            )
+            emitted_text = collapsed_line
+        else:
+            emitted_text = raw_output.rstrip("\n")
+        return {
+            "is_empty": False,
+            "has_sections": False,
+            "total_files": 0,
+            "collapsed_count": len(collapsed_failures),
+            "emitted": emitted_text,
+            "failures": collapsed_failures,
+            "summary": "diff output",
+        }
+
+    preamble_text = "\n".join(preamble).strip()
+    if preamble_text:
+        out_parts.append(preamble_text)
+
+    for sec_lines in sections:
+        sec_text = "\n".join(sec_lines)
+        sec_bytes = len((sec_text + "\n").encode("utf-8"))
+        fpath = _extract_diff_path(sec_lines)
+        hunks = sum(1 for ln in sec_lines if ln.startswith("@@ "))
+        adds = sum(1 for ln in sec_lines if ln.startswith("+") and not ln.startswith("+++ "))
+        dels = sum(1 for ln in sec_lines if ln.startswith("-") and not ln.startswith("--- "))
+
+        if _should_collapse_diff_file(fpath, sec_lines, sec_bytes, diff_cap, max_line_chars):
+            idx = len(collapsed_failures) + 1
+            collapsed_line = (
+                f"[COLLAPSED #{idx}] {fpath} ({hunks} hunks, +{adds}/-{dels}, {sec_bytes} B) "
+                f"-> Slice: python scripts/bb_test.py --show {idx} --max-lines {DEFAULT_MAX_LINES}"
+            )
+            out_parts.append(collapsed_line)
+            collapsed_failures.append(
+                {
+                    "index": idx,
+                    "test_id": fpath,
+                    "file": fpath,
+                    "line": 0,
+                    "error": f"collapsed diff ({hunks} hunks, +{adds}/-{dels}, {sec_bytes} B)",
+                    "summary": collapsed_line,
+                    "traceback": sec_text.rstrip(),
+                }
+            )
+        else:
+            out_parts.append(sec_text)
+
+    summary = (
+        f"{len(sections)} files changed ({len(collapsed_failures)} collapsed)"
+        if collapsed_failures
+        else f"{len(sections)} files changed"
+    )
+    return {
+        "is_empty": False,
+        "has_sections": True,
+        "total_files": len(sections),
+        "collapsed_count": len(collapsed_failures),
+        "emitted": "\n".join(out_parts),
+        "failures": collapsed_failures,
+        "summary": summary,
+    }
+
+
+def _load_config(root: Path) -> dict[str, Any]:
     cfg_path = root / ".agents" / "bb_test.json"
     if not cfg_path.is_file():
-        return None
+        return {}
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cmd = data.get("cmd") if isinstance(data, dict) else None
-        return str(cmd) if cmd else None
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return None
+        return {}
+
+
+def _load_configured_cmd(root: Path) -> str | None:
+    data = _load_config(root)
+    cmd = data.get("cmd")
+    return str(cmd) if cmd else None
+
+
+def _has_unquoted_shell_ops(cmd_str: str) -> bool:
+    """Detect shell chaining/redirection operators outside single or double quotes."""
+    in_quote: str | None = None
+    i = 0
+    n = len(cmd_str)
+    while i < n:
+        ch = cmd_str[i]
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+            elif ch == "\\" and in_quote == '"' and os.name != "nt" and i + 1 < n:
+                i += 1
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch in ("|", ";", ">", "<"):
+                return True
+            elif ch == "&" and i + 1 < n and cmd_str[i + 1] == "&":
+                return True
+        i += 1
+    return False
+
+
+def _split_cmd_string(cmd_str: str, extra_args: list[str]) -> tuple[str | list[str], bool]:
+    if _has_unquoted_shell_ops(cmd_str):
+        return (cmd_str, True)
+    raw_tokens = shlex.split(cmd_str, posix=(os.name != "nt"))
+    if os.name == "nt":
+        tokens = [
+            tok[1:-1]
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'")
+            else tok
+            for tok in raw_tokens
+        ]
+    else:
+        tokens = raw_tokens
+    if extra_args:
+        tokens.extend(extra_args)
+    return (tokens, False)
+
+
+def _validate_kind(kind: str) -> str:
+    cleaned = str(kind).strip().lower()
+    if cleaned not in VALID_KINDS:
+        allowed = ", ".join(VALID_KINDS)
+        raise ValueError(f"Invalid --kind {kind!r}. Must be one of: {allowed}")
+    return cleaned
+
+
+def _resolve_invocation(
+    root: Path,
+    *,
+    custom_cmd: str | None,
+    kind: str | None,
+    profile: str | None,
+    diff_cap: int | None,
+    extra_args: list[str],
+) -> tuple[str, str | list[str], bool, str, int, int]:
+    """Resolve effective kind, command, shell mode, normalized target, and diff caps."""
+    cfg = _load_config(root)
+    explicit_kind = _validate_kind(kind) if kind is not None else None
+
+    # Resolve diff byte/line caps: CLI --diff-cap > config diff.max_file_bytes > defaults
+    diff_cfg = cfg.get("diff") if isinstance(cfg.get("diff"), dict) else {}
+    cfg_diff_cap = diff_cfg.get("max_file_bytes")
+    if diff_cap is not None:
+        resolved_diff_cap = max(1, int(diff_cap))
+    elif isinstance(cfg_diff_cap, int) and cfg_diff_cap > 0:
+        resolved_diff_cap = cfg_diff_cap
+    else:
+        resolved_diff_cap = DEFAULT_DIFF_CAP_BYTES
+
+    cfg_max_line = diff_cfg.get("max_line_chars")
+    resolved_max_line_chars = (
+        cfg_max_line if isinstance(cfg_max_line, int) and cfg_max_line > 0 else DEFAULT_DIFF_MAX_LINE_CHARS
+    )
+
+    profiles = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
+    resolved_cmd_str: str | None = custom_cmd
+    resolved_kind: str
+
+    if profile is not None:
+        if profile not in profiles:
+            raise ValueError(f"Unknown profile {profile!r} in .agents/bb_test.json")
+        entry = profiles[profile]
+        if isinstance(entry, str):
+            prof_cmd = entry
+            prof_kind = profile.lower() if profile.lower() in VALID_KINDS else "cmd"
+        elif isinstance(entry, dict):
+            raw_pcmd = entry.get("cmd")
+            prof_cmd = str(raw_pcmd) if raw_pcmd else None
+            raw_pkind = entry.get("kind")
+            if raw_pkind:
+                prof_kind = _validate_kind(str(raw_pkind))
+            else:
+                prof_kind = profile.lower() if profile.lower() in VALID_KINDS else "cmd"
+        else:
+            raise ValueError(f"Invalid profile entry for {profile!r} in .agents/bb_test.json")
+
+        resolved_kind = explicit_kind or prof_kind
+        if resolved_cmd_str is None:
+            resolved_cmd_str = prof_cmd
+        if not resolved_cmd_str and resolved_kind != "diff":
+            raise ValueError(f"Profile {profile!r} has no command configured")
+    elif custom_cmd is not None:
+        resolved_kind = explicit_kind or "cmd"
+    elif explicit_kind is not None:
+        resolved_kind = explicit_kind
+        if resolved_kind == "test":
+            top_cmd = cfg.get("cmd")
+            resolved_cmd_str = str(top_cmd) if top_cmd else None
+        elif resolved_kind == "diff":
+            resolved_cmd_str = None
+        else:
+            # Check if a profile matching the requested kind exists in .agents/bb_test.json
+            entry = profiles.get(resolved_kind)
+            if isinstance(entry, str) and entry.strip():
+                resolved_cmd_str = entry
+            elif isinstance(entry, dict) and entry.get("cmd"):
+                resolved_cmd_str = str(entry["cmd"])
+            else:
+                raise ValueError(
+                    f"No command configured for --kind {resolved_kind!r}; "
+                    f"pass --cmd or configure .agents/bb_test.json profiles"
+                )
+    else:
+        top_cmd = cfg.get("cmd")
+        top_kind = cfg.get("kind")
+        resolved_kind = _validate_kind(str(top_kind)) if top_kind else "test"
+        resolved_cmd_str = str(top_cmd) if top_cmd else None
+
+    if resolved_cmd_str:
+        cmd, use_shell = _split_cmd_string(resolved_cmd_str, extra_args)
+    elif resolved_kind == "diff":
+        cmd = ["git", "diff", *extra_args]
+        use_shell = False
+    else:
+        has_tb = any(a == "--tb" or a.startswith("--tb=") for a in extra_args)
+        cmd = [sys.executable, "-m", "pytest"]
+        if not has_tb:
+            cmd.append("--tb=short")
+        cmd.extend(["-r", "fE", *extra_args])
+        use_shell = False
+
+    cmd_target = _normalize_cmd_target(resolved_cmd_str, extra_args, kind=resolved_kind)
+    return (
+        resolved_kind,
+        cmd,
+        use_shell,
+        cmd_target,
+        resolved_diff_cap,
+        resolved_max_line_chars,
+    )
 
 
 def _log_metric(root: Path, **kwargs: Any) -> None:
@@ -226,10 +770,23 @@ def _log_metric(root: Path, **kwargs: Any) -> None:
         pass
 
 
-def _normalize_cmd_target(custom_cmd: str | None, extra_args: list[str]) -> str:
-    """Normalize bb_test target so identical test invocations share recovery episodes."""
+def _normalize_cmd_target(
+    custom_cmd: str | None,
+    extra_args: list[str],
+    *,
+    kind: str = "test",
+) -> str:
+    """Normalize bb_test target so identical invocations share recovery episodes."""
     if custom_cmd:
-        return " ".join(custom_cmd.strip().split())
+        base = " ".join(custom_cmd.strip().split())
+        if extra_args:
+            tail = " ".join(arg.replace("\\", "/") for arg in extra_args)
+            return f"{base} {tail}"
+        return base
+    if kind == "diff":
+        if extra_args:
+            return " ".join(["git", "diff", *(arg.replace("\\", "/") for arg in extra_args)])
+        return "git diff"
     targets: list[str] = []
     skip_next = False
     for arg in extra_args:
@@ -251,8 +808,56 @@ def _normalize_cmd_target(custom_cmd: str | None, extra_args: list[str]) -> str:
     return " ".join(targets) if targets else "pytest (all)"
 
 
+def _read_previous_fail(fail_path: Path) -> dict[str, Any] | None:
+    if not fail_path.is_file():
+        return None
+    try:
+        data = json.loads(fail_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _should_trigger_strike2(
+    prev: dict[str, Any] | None,
+    *,
+    kind: str,
+    first_fail_id: str,
+    now_ts: float,
+) -> bool:
+    if not isinstance(prev, dict) or not first_fail_id:
+        return False
+    if prev.get("exit_code", 0) == 0:
+        return False
+    prev_kind = str(prev.get("kind", "test") or "test")
+    if prev_kind != kind:
+        return False
+    prev_first = str(prev.get("first_fail_id", "") or "")
+    if not prev_first:
+        prev_failures = prev.get("failures")
+        if isinstance(prev_failures, list) and prev_failures and isinstance(prev_failures[0], dict):
+            prev_first = str(prev_failures[0].get("test_id", "") or "")
+    if prev_first != first_fail_id:
+        return False
+    if bool(prev.get("recalled_since_fail", False)):
+        return False
+    prev_ts = prev.get("ts")
+    if not isinstance(prev_ts, (int, float)):
+        return False
+    delta = now_ts - float(prev_ts)
+    return 0.0 <= delta <= STRIKE2_WINDOW_S
+
+
+def _build_strike2_lines(traceback_text: str) -> list[str]:
+    non_empty = [ln for ln in traceback_text.splitlines() if ln.strip()]
+    tail = non_empty[-STRIKE2_TAIL_LINES:]
+    if not tail:
+        return []
+    return ["Auto-slice (strike 2):", *tail]
+
+
 def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
-    fail_path = root / ".blackbox" / "latest_fail.json"
+    fail_path = root.resolve() / ".blackbox" / "latest_fail.json"
     if not fail_path.is_file():
         print(f"No failure log found at {fail_path.as_posix()}", file=sys.stderr)
         return 1
@@ -267,17 +872,39 @@ def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
         print("No recorded failures in latest run.")
         return 0
 
-    match = next((f for f in failures if query in f.get("test_id", "")), None)
+    match: dict[str, Any] | None = None
+    # 1. Resolve 1-based numeric index first.
+    q_stripped = query.strip()
+    if q_stripped.isascii() and q_stripped.isdigit():
+        q_idx = int(q_stripped)
+        if q_idx >= 1:
+            match = next((f for f in failures if f.get("index") == q_idx), None)
+            if match is None and q_idx <= len(failures):
+                match = failures[q_idx - 1]
+    # 2. Fallback: case-sensitive then case-insensitive substring on test_id.
+    if match is None:
+        match = next((f for f in failures if query in str(f.get("test_id", ""))), None)
     if match is None:
         ql = query.lower()
-        match = next((f for f in failures if ql in f.get("test_id", "").lower()), None)
+        match = next((f for f in failures if ql in str(f.get("test_id", "")).lower()), None)
     if match is None:
-        avail = ", ".join(f.get("test_id", "?") for f in failures[:5])
+        avail = ", ".join(str(f.get("test_id", "?")) for f in failures[:5])
         print(f"No failure matching {query!r}. Available: {avail}", file=sys.stderr)
         return 1
 
+    kind = str(data.get("kind", "test") or "test")
+    # Mark recalled_since_fail = True so Strike-2 auto-slice suppresses on the next run.
+    data["recalled_since_fail"] = True
+    try:
+        fail_path.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
+    except Exception:
+        pass
+
     limit = max(1, int(max_lines))
-    loc = f"{match.get('file', 'unknown')}:{match.get('line', 0)}"
+    if kind == "diff" and not match.get("line"):
+        loc = str(match.get("file", "unknown"))
+    else:
+        loc = f"{match.get('file', 'unknown')}:{match.get('line', 0)}"
     header = f"SLICE: {match['test_id']} (@ {loc}) -> {match.get('error', '')}"
     tb_lines = str(match.get("traceback", "")).splitlines()
     all_lines = [header] + tb_lines
@@ -304,6 +931,7 @@ def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
         raw_bytes=raw_fail_bytes,
         emitted_bytes=len((emitted + "\n").encode("utf-8")),
         max_lines=limit,
+        kind=kind,
     )
     return 0
 
@@ -312,36 +940,37 @@ def run_blackbox(
     root: Path,
     custom_cmd: str | None,
     extra_args: list[str],
+    *,
+    kind: str | None = None,
+    profile: str | None = None,
+    diff_cap: int | None = None,
 ) -> int:
     root = root.resolve()
     blackbox_dir = root / ".blackbox"
     blackbox_dir.mkdir(parents=True, exist_ok=True)
+    fail_path = blackbox_dir / "latest_fail.json"
 
-    cmd_str = custom_cmd or _load_configured_cmd(root)
-    use_shell = False
-    if cmd_str:
-        # Use shell only if shell metacharacters are present; otherwise split safely.
-        if any(op in cmd_str for op in ("&&", "||", "|", ";", ">", "<")):
-            cmd: str | list[str] = cmd_str
-            use_shell = True
-        else:
-            raw_tokens = shlex.split(cmd_str, posix=(os.name != "nt"))
-            if os.name == "nt":
-                cmd = [
-                    tok[1:-1]
-                    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'")
-                    else tok
-                    for tok in raw_tokens
-                ]
-            else:
-                cmd = raw_tokens
-            if extra_args:
-                cmd.extend(extra_args)
-    else:
-        cmd = [sys.executable, "-m", "pytest", "--tb=short", "-r", "fE", *extra_args]
+    (
+        resolved_kind,
+        cmd,
+        use_shell,
+        cmd_target,
+        resolved_diff_cap,
+        resolved_max_line_chars,
+    ) = _resolve_invocation(
+        root,
+        custom_cmd=custom_cmd,
+        kind=kind,
+        profile=profile,
+        diff_cap=diff_cap,
+        extra_args=extra_args,
+    )
+
+    prev_fail = _read_previous_fail(fail_path)
 
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    env["PRISM_BB_ACTIVE"] = "1"
 
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -356,6 +985,7 @@ def run_blackbox(
         env=env,
     )
     elapsed = time.monotonic() - t0
+    now_ts = time.time()
     raw_output = proc.stdout or ""
     exit_code = int(proc.returncode)
 
@@ -363,14 +993,109 @@ def run_blackbox(
     raw_log = (
         f"# cmd: {cmd_display}\n"
         f"# cwd: {root.as_posix()}\n"
+        f"# kind: {resolved_kind}\n"
         f"# exit_code: {exit_code}\n"
         f"# elapsed_s: {elapsed:.2f}\n"
         f"{raw_output}"
     )
     (blackbox_dir / "latest_raw.log").write_text(raw_log, encoding="utf-8", newline="\n")
 
-    parsed = parse_test_output(raw_output, exit_code)
+    raw_bytes = len(raw_output.encode("utf-8"))
+    elapsed_ms = int(round(elapsed * 1000))
+
+    if resolved_kind == "diff":
+        diff_res = process_diff_output(
+            raw_output,
+            diff_cap=resolved_diff_cap,
+            max_line_chars=resolved_max_line_chars,
+        )
+        # If git diff itself errored out with no diff sections, report structured NO PASS.
+        if exit_code != 0 and not diff_res["has_sections"]:
+            parsed = parse_generic_diagnostics(raw_output, exit_code)
+            first = parsed["failures"][0]
+            raw_first_id = str(first["test_id"])
+            fail_payload = {
+                "kind": "diff",
+                "ts": now_ts,
+                "first_fail_id": raw_first_id,
+                "recalled_since_fail": False,
+                "command": cmd_display,
+                "exit_code": exit_code,
+                "elapsed_s": round(elapsed, 2),
+                "summary": parsed["summary"],
+                "failed_count": parsed["failed_count"],
+                "failures": parsed["failures"],
+            }
+            fail_path.write_text(json.dumps(fail_payload, indent=2), encoding="utf-8", newline="\n")
+
+            test_id = _clean_single_line(raw_first_id, 96)
+            err = _clean_single_line(str(first["error"]), 100)
+            loc = f"{first['file']}:{first['line']}" if first.get("line") else str(first["file"])
+            out_lines = [
+                f"NO PASS [diff | {parsed['failed_count']} failed | {elapsed:.2f}s]",
+                f"First fail: {test_id} -> {err} (@ {loc})",
+                f"Slice: python scripts/bb_test.py --show 1 --max-lines {DEFAULT_MAX_LINES}",
+            ]
+            emitted = "\n".join(out_lines)
+            print(emitted)
+            _log_metric(
+                root,
+                tool="bb_test",
+                target=cmd_target,
+                raw_bytes=raw_bytes,
+                emitted_bytes=len((emitted + "\n").encode("utf-8")),
+                exit_code=exit_code,
+                elapsed_ms=elapsed_ms,
+                first_fail_id=raw_first_id,
+                kind="diff",
+            )
+            return exit_code
+
+        collapsed_failures = diff_res["failures"]
+        first_fail_id = str(collapsed_failures[0]["test_id"]) if collapsed_failures else ""
+        fail_payload = {
+            "kind": "diff",
+            "ts": now_ts,
+            "first_fail_id": first_fail_id,
+            "recalled_since_fail": False,
+            "command": cmd_display,
+            "exit_code": exit_code,
+            "elapsed_s": round(elapsed, 2),
+            "summary": diff_res["summary"],
+            "failed_count": len(collapsed_failures),
+            "failures": collapsed_failures,
+        }
+        fail_path.write_text(json.dumps(fail_payload, indent=2), encoding="utf-8", newline="\n")
+
+        if diff_res["is_empty"]:
+            emitted = f"PASS [diff | 0 files changed | {elapsed:.2f}s]"
+        else:
+            emitted = diff_res["emitted"]
+        print(emitted)
+        _log_metric(
+            root,
+            tool="bb_test",
+            target=cmd_target,
+            raw_bytes=raw_bytes,
+            emitted_bytes=len((emitted + "\n").encode("utf-8")),
+            exit_code=exit_code,
+            elapsed_ms=elapsed_ms,
+            first_fail_id=first_fail_id,
+            kind="diff",
+        )
+        return exit_code
+
+    if resolved_kind == "test":
+        parsed = parse_test_output(raw_output, exit_code)
+    else:
+        parsed = parse_generic_diagnostics(raw_output, exit_code)
+
+    raw_first_id = str(parsed["failures"][0]["test_id"]) if parsed["failures"] else ""
     fail_payload = {
+        "kind": resolved_kind,
+        "ts": now_ts,
+        "first_fail_id": raw_first_id,
+        "recalled_since_fail": False,
         "command": cmd_display,
         "exit_code": exit_code,
         "elapsed_s": round(elapsed, 2),
@@ -378,18 +1103,13 @@ def run_blackbox(
         "failed_count": parsed["failed_count"],
         "failures": parsed["failures"],
     }
-    (blackbox_dir / "latest_fail.json").write_text(
-        json.dumps(fail_payload, indent=2),
-        encoding="utf-8",
-        newline="\n",
-    )
-
-    cmd_target = _normalize_cmd_target(cmd_str, extra_args)
-    raw_bytes = len(raw_output.encode("utf-8"))
-    elapsed_ms = int(round(elapsed * 1000))
+    fail_path.write_text(json.dumps(fail_payload, indent=2), encoding="utf-8", newline="\n")
 
     if exit_code == 0:
-        out_line = f"PASS [{parsed['summary']} | {elapsed:.2f}s]"
+        if resolved_kind == "test":
+            out_line = f"PASS [{parsed['summary']} | {elapsed:.2f}s]"
+        else:
+            out_line = f"PASS [{resolved_kind} | {parsed['summary']} | {elapsed:.2f}s]"
         print(out_line)
         _log_metric(
             root,
@@ -400,20 +1120,34 @@ def run_blackbox(
             exit_code=0,
             elapsed_ms=elapsed_ms,
             first_fail_id="",
+            kind=resolved_kind,
         )
         return 0
 
     first = parsed["failures"][0]
-    raw_first_id = str(first["test_id"])
     test_id = _clean_single_line(raw_first_id, 96)
     err = _clean_single_line(str(first["error"]), 100)
     loc = f"{first['file']}:{first['line']}" if first.get("line") else str(first["file"])
 
+    if resolved_kind == "test":
+        header = f"NO PASS [{parsed['failed_count']} failed | {elapsed:.2f}s]"
+    else:
+        header = f"NO PASS [{resolved_kind} | {parsed['failed_count']} failed | {elapsed:.2f}s]"
+
     out_lines = [
-        f"NO PASS [{parsed['failed_count']} failed | {elapsed:.2f}s]",
+        header,
         f"First fail: {test_id} -> {err} (@ {loc})",
-        f'Slice: python scripts/bb_test.py --show "{test_id}" --max-lines {DEFAULT_MAX_LINES}',
+        f"Slice: python scripts/bb_test.py --show 1 --max-lines {DEFAULT_MAX_LINES}",
     ]
+
+    if _should_trigger_strike2(
+        prev_fail,
+        kind=resolved_kind,
+        first_fail_id=raw_first_id,
+        now_ts=now_ts,
+    ):
+        out_lines.extend(_build_strike2_lines(str(first.get("traceback", ""))))
+
     emitted = "\n".join(out_lines)
     print(emitted)
     _log_metric(
@@ -425,6 +1159,7 @@ def run_blackbox(
         exit_code=exit_code,
         elapsed_ms=elapsed_ms,
         first_fail_id=raw_first_id,
+        kind=resolved_kind,
     )
     return exit_code
 
@@ -433,6 +1168,9 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "root": Path.cwd(),
         "cmd": None,
+        "kind": None,
+        "profile": None,
+        "diff_cap": None,
         "show": None,
         "max_lines": DEFAULT_MAX_LINES,
         "extra_args": [],
@@ -453,17 +1191,65 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             opts["root"] = Path(argv[i + 1])
             i += 2
             continue
+        if tok.startswith("--root="):
+            opts["root"] = Path(tok.split("=", 1)[1])
+            i += 1
+            continue
         if tok == "--cmd":
             if i + 1 >= len(argv):
                 raise ValueError("--cmd requires a command string")
             opts["cmd"] = argv[i + 1]
             i += 2
             continue
+        if tok.startswith("--cmd="):
+            opts["cmd"] = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--kind":
+            if i + 1 >= len(argv):
+                raise ValueError("--kind requires a verification kind")
+            opts["kind"] = _validate_kind(argv[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--kind="):
+            opts["kind"] = _validate_kind(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok == "--profile":
+            if i + 1 >= len(argv):
+                raise ValueError("--profile requires a profile name")
+            opts["profile"] = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            opts["profile"] = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok == "--diff-cap":
+            if i + 1 >= len(argv):
+                raise ValueError("--diff-cap requires a positive integer byte cap")
+            cap_val = int(argv[i + 1])
+            if cap_val <= 0:
+                raise ValueError("--diff-cap must be a positive integer")
+            opts["diff_cap"] = cap_val
+            i += 2
+            continue
+        if tok.startswith("--diff-cap="):
+            cap_val = int(tok.split("=", 1)[1])
+            if cap_val <= 0:
+                raise ValueError("--diff-cap must be a positive integer")
+            opts["diff_cap"] = cap_val
+            i += 1
+            continue
         if tok == "--show":
             if i + 1 >= len(argv):
-                raise ValueError("--show requires a test ID substring")
+                raise ValueError("--show requires a 1-based index or ID substring")
             opts["show"] = argv[i + 1]
             i += 2
+            continue
+        if tok.startswith("--show="):
+            opts["show"] = tok.split("=", 1)[1]
+            i += 1
             continue
         if tok == "--max-lines":
             if i + 1 >= len(argv):
@@ -471,20 +1257,37 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             opts["max_lines"] = int(argv[i + 1])
             i += 2
             continue
+        if tok.startswith("--max-lines="):
+            opts["max_lines"] = int(tok.split("=", 1)[1])
+            i += 1
+            continue
         opts["extra_args"].append(tok)
         i += 1
     return opts
 
 
 def _usage() -> str:
+    kinds = "|".join(VALID_KINDS)
     return (
         "Usage:\n"
-        "  python scripts/bb_test.py [--root <dir>] [--cmd \"<command>\"] [pytest_args...]\n"
-        "  python scripts/bb_test.py [--root <dir>] --show \"<test_id_substring>\" [--max-lines 40]\n"
+        f'  python scripts/bb_test.py [--root <dir>] [--kind {kinds}] [--profile <name>] '
+        '[--cmd "<command>"] [--diff-cap <bytes>] [extra_args...]\n'
+        '  python scripts/bb_test.py [--root <dir>] --show "<index_or_substring>" [--max-lines 40]\n'
     )
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     try:
         opts = _parse_cli(sys.argv[1:] if argv is None else argv)
     except ValueError as exc:
@@ -498,7 +1301,18 @@ def main(argv: list[str] | None = None) -> int:
     if opts["show"] is not None:
         return show_failure_slice(opts["root"], opts["show"], opts["max_lines"])
 
-    return run_blackbox(opts["root"], opts["cmd"], opts["extra_args"])
+    try:
+        return run_blackbox(
+            opts["root"],
+            opts["cmd"],
+            opts["extra_args"],
+            kind=opts["kind"],
+            profile=opts["profile"],
+            diff_cap=opts["diff_cap"],
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}\n{_usage()}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

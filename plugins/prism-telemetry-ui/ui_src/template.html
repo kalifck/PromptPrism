@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>PromptPrism Context ROI Telemetry</title>
   <style>
     :root {
@@ -31,7 +32,12 @@
       --radius-sm: 6px;
     }
 
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+
     :root[data-theme="dark"] {
+      color-scheme: dark;
       --bg-primary: var(--color-background-primary, #0b1120);
       --bg-secondary: var(--color-background-secondary, #111827);
       --bg-tertiary: var(--color-background-tertiary, #1e293b);
@@ -294,6 +300,7 @@
 
     .runway-details {
       width: 100%;
+      min-width: 0;
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -308,16 +315,18 @@
     }
 
     .runway-row {
+      min-width: 0;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
     }
 
     .runway-row-head {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: baseline;
-      gap: 8px;
+      gap: 4px 8px;
     }
 
     .runway-label {
@@ -372,6 +381,57 @@
       color: var(--text-secondary);
     }
 
+    .hard-efficiency {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .kind-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 1px;
+    }
+
+    .kind-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      padding: 2px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-primary);
+      background: var(--bg-tertiary);
+      color: var(--text-primary);
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+
+    .kind-pill.test {
+      background: var(--bg-info);
+      border-color: var(--accent-info);
+    }
+
+    .kind-pill.other {
+      background: var(--bg-tertiary);
+      border-color: var(--border-primary);
+    }
+
+    .kind-pill .kind-tag {
+      font-weight: 700;
+    }
+
+    .kind-pill.muted {
+      color: var(--text-secondary);
+      border-color: var(--border-secondary);
+      background: var(--bg-tertiary);
+    }
+
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
@@ -409,6 +469,8 @@
       padding: 1px 7px;
       border-radius: 999px;
       font-family: var(--font-mono);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .status-badge.success { background: var(--bg-success); color: var(--accent-success); }
@@ -580,38 +642,43 @@
 
     <section class="runway-card" aria-label="Context Window Runway">
       <div class="gauge-wrap">
-        <svg class="gauge-svg" viewBox="0 0 200 124" role="img" aria-label="Hard vs Estimated Effective Window Runway Gauge">
-          <!-- Outer track: Estimated Effective Runway -->
+        <svg class="gauge-svg" viewBox="0 0 200 124" role="img" aria-label="Hard Measured (Outer) vs Estimated Effective (Inner) Window Runway Gauge">
+          <!-- Primary Outer Ring: Hard Measured Runway (ground truth) -->
           <path d="M 22 106 A 78 78 0 0 1 178 106" fill="none" stroke="var(--bg-tertiary)" stroke-width="12" stroke-linecap="round" />
-          <path id="arcEffective" d="M 22 106 A 78 78 0 0 1 178 106" fill="none" stroke="var(--accent-success)" stroke-width="12" stroke-linecap="round" stroke-dasharray="245.04" stroke-dashoffset="245.04" />
-          <!-- Inner track: Hard Measured Runway -->
-          <path d="M 40 106 A 60 60 0 0 1 160 106" fill="none" stroke="var(--bg-tertiary)" stroke-width="10" stroke-linecap="round" />
-          <path id="arcHard" d="M 40 106 A 60 60 0 0 1 160 106" fill="none" stroke="var(--accent-info)" stroke-width="10" stroke-linecap="round" stroke-dasharray="188.5" stroke-dashoffset="188.5" />
-          <text id="gaugeMainPct" x="100" y="84" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="20" font-weight="700">0.00%</text>
-          <text id="gaugeSubLabel" x="100" y="102" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-ui)" font-size="10.5">Effective Runway</text>
+          <path id="arcHard" d="M 22 106 A 78 78 0 0 1 178 106" fill="none" stroke="var(--accent-info)" stroke-width="12" stroke-linecap="round" stroke-dasharray="245.04" stroke-dashoffset="245.04" />
+          <!-- Secondary Inner Ring: Estimated Effective Runway (modeled AST) -->
+          <path d="M 40 106 A 60 60 0 0 1 160 106" fill="none" stroke="var(--bg-tertiary)" stroke-width="9" stroke-linecap="round" />
+          <path id="arcEffective" d="M 40 106 A 60 60 0 0 1 160 106" fill="none" stroke="var(--accent-success)" stroke-width="9" stroke-linecap="round" stroke-dasharray="188.50" stroke-dashoffset="188.50" />
+          <text id="gaugeMainPct" x="100" y="84" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="19" font-weight="700">0.00%</text>
+          <text id="gaugeSubLabel" x="100" y="102" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-ui)" font-size="10.5">Hard Measured</text>
         </svg>
-        <div id="gaugeCaption" class="gauge-caption">500,000-token window</div>
+        <div id="gaugeCaption" class="gauge-caption">Outer: Hard · Inner: Est. Effective (500k)</div>
       </div>
 
       <div class="runway-details">
-        <div class="section-kicker">500k Window Runway Preserved</div>
+        <div id="windowKicker" class="section-kicker">500k Window Runway Preserved</div>
 
         <div class="runway-row">
           <div class="runway-row-head">
-            <span class="runway-label"><span id="hardDot" class="dot info"></span>Hard Measured Runway</span>
+            <span class="runway-label"><span id="hardDot" class="dot info"></span>Hard Measured Runway (Primary · Outer)</span>
             <span id="hardVal" class="mono-val">0 tok (0.00%)</span>
           </div>
           <div class="bar-track"><div id="hardBar" class="bar-fill info" style="width: 0%"></div></div>
-          <div class="runway-sub">Exact net stdout tokens kept out of context (`bb_test` raw − emitted − `--show` recall spend).</div>
+          <div id="hardEfficiency" class="hard-efficiency">N/A tok/run emitted · N/A CLI noise blocked</div>
+          <div id="kindBreakdown" class="kind-strip" aria-label="Verification kind breakdown">
+            <span class="kind-pill test muted"><span class="kind-tag">test</span> · 0 runs · 0 tok</span>
+            <span class="kind-pill other muted"><span class="kind-tag">check/build/diff</span> · 0 runs · 0 tok</span>
+          </div>
+          <div class="runway-sub">Ground-truth net stdout tokens kept out of context (`bb_test` raw − emitted − `--show` recall spend across all kinds).</div>
         </div>
 
         <div class="runway-row">
           <div class="runway-row-head">
-            <span class="runway-label"><span id="effDot" class="dot success"></span>Estimated Effective Runway</span>
+            <span class="runway-label"><span id="effDot" class="dot success"></span>Estimated Effective Runway (Modeled · Inner)</span>
             <span id="effVal" class="mono-val">0 tok (0.00%)</span>
           </div>
           <div class="bar-track"><div id="effBar" class="bar-fill success" style="width: 0%"></div></div>
-          <div class="runway-sub">Hard Measured + 10-min deduplicated, canary-capped 1-hop AST offload net of digest tokens.</div>
+          <div class="runway-sub">Hard Measured + 12 KB slice-capped, 30-min file-deduped 1-hop AST offload net of digest tokens (`--write-map` excluded).</div>
         </div>
       </div>
     </section>
@@ -624,7 +691,7 @@
         </div>
         <div id="compBig" class="kpi-big">N/A</div>
         <div class="kpi-rows">
-          <div class="kpi-row"><span>Raw test output</span><strong id="stdoutRaw">0 tok</strong></div>
+          <div class="kpi-row"><span>Raw CLI output</span><strong id="stdoutRaw">0 tok</strong></div>
           <div class="kpi-row"><span>Total emitted (+recalls)</span><strong id="stdoutEmit">0 tok</strong></div>
           <div class="kpi-row"><span>Net saved</span><strong id="stdoutNet">0 tok</strong></div>
         </div>

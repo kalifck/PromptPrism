@@ -2,7 +2,7 @@
 """PromptPrism v2 — Portable Zero-Dependency Antigravity Workspace Installer.
 
 Usage:
-  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--dry-run] [--force-scripts]
+  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--with-hooks] [--dry-run] [--force-scripts]
 
 Safely installs deterministic PromptPrism v2 customizations (`prompt-prism.md`,
 `scout-medic.md`, `skills/baton/SKILL.md`, `scripts/repo_graph.py`, `scripts/bb_test.py`,
@@ -66,6 +66,15 @@ UI_PLUGIN_FILES: tuple[tuple[str, str, bool], ...] = (
 )
 UI_MCP_CONFIG_SRC_REL = "plugins/prism-telemetry-ui/mcp_config.json"
 UI_MCP_CONFIG_DST_REL = ".agents/plugins/prism-telemetry-ui/mcp_config.json"
+
+# Optional cross-harness shell guard hooks (installed ONLY when --with-hooks is passed).
+HOOK_FILES: tuple[tuple[str, str, bool], ...] = (
+    ("templates/hooks/prism_guard.py", ".agents/hooks/prism_guard.py", True),
+    ("templates/hooks/opencode-prism-guard.js", ".opencode/plugins/prism-guard.js", False),
+)
+HOOK_GUARD_MARKER = "prism_guard.py"
+CLAUDE_SETTINGS_REL = ".claude/settings.json"
+CURSOR_HOOKS_REL = ".cursor/hooks.json"
 
 AGENTS_TEMPLATE_REL = "templates/AGENTS.template.md"
 GLOBAL_RULE_SRC_REL = "templates/rules/context-hygiene.md"
@@ -160,16 +169,177 @@ def _sync_bytes(
     }
 
 
+def _python_cmd() -> str:
+    return "python" if os.name == "nt" else "python3"
+
+
 def _render_ui_mcp_config(src: Path) -> bytes:
     """Adapt python command cleanly for Windows (`python`) vs POSIX (`python3`)."""
     data = json.loads(src.read_text(encoding="utf-8"))
-    py_cmd = "python" if os.name == "nt" else "python3"
+    py_cmd = _python_cmd()
     servers = data.get("mcpServers")
     if isinstance(servers, dict):
         for cfg in servers.values():
             if isinstance(cfg, dict) and cfg.get("command") in ("python", "python3"):
                 cfg["command"] = py_cmd
     return (json.dumps(data, indent=2) + "\n").encode("utf-8")
+
+
+def _has_claude_guard(entries: list[Any]) -> bool:
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        cmd = entry.get("command")
+        if isinstance(cmd, str) and HOOK_GUARD_MARKER in cmd:
+            return True
+        nested = entry.get("hooks")
+        if isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, dict):
+                    item_cmd = item.get("command")
+                    if isinstance(item_cmd, str) and HOOK_GUARD_MARKER in item_cmd:
+                        return True
+    return False
+
+
+def _merge_claude_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, str]:
+    guard_entry: dict[str, Any] = {
+        "matcher": "Bash",
+        "hooks": [
+            {
+                "type": "command",
+                "command": f"{py_cmd} .agents/hooks/prism_guard.py --harness claude",
+            }
+        ],
+    }
+
+    if dst.exists():
+        try:
+            data = json.loads(dst.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"action": "SKIP", "path": str(dst), "detail": "malformed JSON (preserved)"}
+        if not isinstance(data, dict):
+            return {"action": "SKIP", "path": str(dst), "detail": "malformed JSON (preserved)"}
+
+        hooks = data.get("hooks")
+        if hooks is None:
+            hooks = {}
+            data["hooks"] = hooks
+        elif not isinstance(hooks, dict):
+            return {
+                "action": "SKIP",
+                "path": str(dst),
+                "detail": "unexpected hooks schema (preserved)",
+            }
+
+        pre_tool = hooks.get("PreToolUse")
+        if pre_tool is None:
+            pre_tool = []
+            hooks["PreToolUse"] = pre_tool
+        elif not isinstance(pre_tool, list):
+            return {
+                "action": "SKIP",
+                "path": str(dst),
+                "detail": "unexpected PreToolUse schema (preserved)",
+            }
+
+        if _has_claude_guard(pre_tool):
+            return {
+                "action": "UNCHANGED",
+                "path": str(dst),
+                "detail": "prism_guard.py already registered",
+            }
+
+        pre_tool.append(guard_entry)
+        action = "UPDATE"
+        detail = "merged PreToolUse Bash guard"
+    else:
+        data = {"hooks": {"PreToolUse": [guard_entry]}}
+        action = "CREATE"
+        detail = "added PreToolUse Bash guard"
+
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(payload)
+    return {
+        "action": f"DRY-RUN {action}" if dry_run else action,
+        "path": str(dst),
+        "detail": detail,
+    }
+
+
+def _has_cursor_guard(entries: list[Any]) -> bool:
+    for entry in entries:
+        if isinstance(entry, dict):
+            cmd = entry.get("command")
+            if isinstance(cmd, str) and HOOK_GUARD_MARKER in cmd:
+                return True
+        elif isinstance(entry, str) and HOOK_GUARD_MARKER in entry:
+            return True
+    return False
+
+
+def _merge_cursor_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, str]:
+    guard_entry: dict[str, Any] = {
+        "command": f"{py_cmd} .agents/hooks/prism_guard.py --harness cursor",
+    }
+
+    if dst.exists():
+        try:
+            data = json.loads(dst.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"action": "SKIP", "path": str(dst), "detail": "malformed JSON (preserved)"}
+        if not isinstance(data, dict):
+            return {"action": "SKIP", "path": str(dst), "detail": "malformed JSON (preserved)"}
+
+        data.setdefault("version", 1)
+        hooks = data.get("hooks")
+        if hooks is None:
+            hooks = {}
+            data["hooks"] = hooks
+        elif not isinstance(hooks, dict):
+            return {
+                "action": "SKIP",
+                "path": str(dst),
+                "detail": "unexpected hooks schema (preserved)",
+            }
+
+        before_shell = hooks.get("beforeShellExecution")
+        if before_shell is None:
+            before_shell = []
+            hooks["beforeShellExecution"] = before_shell
+        elif not isinstance(before_shell, list):
+            return {
+                "action": "SKIP",
+                "path": str(dst),
+                "detail": "unexpected beforeShellExecution schema (preserved)",
+            }
+
+        if _has_cursor_guard(before_shell):
+            return {
+                "action": "UNCHANGED",
+                "path": str(dst),
+                "detail": "prism_guard.py already registered",
+            }
+
+        before_shell.append(guard_entry)
+        action = "UPDATE"
+        detail = "merged beforeShellExecution guard"
+    else:
+        data = {"version": 1, "hooks": {"beforeShellExecution": [guard_entry]}}
+        action = "CREATE"
+        detail = "added beforeShellExecution guard"
+
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(payload)
+    return {
+        "action": f"DRY-RUN {action}" if dry_run else action,
+        "path": str(dst),
+        "detail": detail,
+    }
 
 
 def _ensure_gitignore_blackbox(target: Path, *, dry_run: bool) -> dict[str, str]:
@@ -208,6 +378,7 @@ def install_workspace(
     *,
     install_global_rule: bool = False,
     with_ui: bool = False,
+    with_hooks: bool = False,
     dry_run: bool = False,
     force_scripts: bool = False,
     init_agents: bool = False,
@@ -307,7 +478,35 @@ def install_workspace(
                 )
             )
 
-    # 7. Optional global micro-rule (never touches ~/.gemini/AGENTS.md)
+    # 7. Optional shell guard hooks (opt-in via --with-hooks; zero hook files when omitted)
+    if with_hooks:
+        py_cmd = _python_cmd()
+        for src_rel, dst_rel, is_exec in HOOK_FILES:
+            actions.append(
+                _sync_file(
+                    kit_root / src_rel,
+                    target_abs / dst_rel,
+                    allow_overwrite=True,
+                    dry_run=dry_run,
+                    executable=is_exec,
+                )
+            )
+        actions.append(
+            _merge_claude_hooks(
+                target_abs / CLAUDE_SETTINGS_REL,
+                py_cmd=py_cmd,
+                dry_run=dry_run,
+            )
+        )
+        actions.append(
+            _merge_cursor_hooks(
+                target_abs / CURSOR_HOOKS_REL,
+                py_cmd=py_cmd,
+                dry_run=dry_run,
+            )
+        )
+
+    # 8. Optional global micro-rule (never touches ~/.gemini/AGENTS.md)
     if install_global_rule:
         resolved_home = (home_dir or Path.home()).resolve()
         src_rule = kit_root / GLOBAL_RULE_SRC_REL
@@ -349,6 +548,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt-in: install optional prism-telemetry-ui MCP App plugin into .agents/plugins/prism-telemetry-ui/.",
     )
     parser.add_argument(
+        "--with-hooks",
+        action="store_true",
+        help="Opt-in: install cross-harness shell guard hooks for Claude Code, Cursor, and OpenCode.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print planned operations without creating or modifying any files.",
@@ -375,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.target),
             install_global_rule=args.install_global_rule,
             with_ui=args.with_ui,
+            with_hooks=args.with_hooks,
             dry_run=args.dry_run,
             force_scripts=args.force_scripts,
             init_agents=args.init_agents,

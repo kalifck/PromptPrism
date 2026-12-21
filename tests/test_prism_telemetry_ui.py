@@ -81,9 +81,25 @@ def test_bundled_dashboard_html_is_self_contained_and_csp_clean() -> None:
     assert 'data-theme="dark"' in html
     assert "ui/initialize" in html
 
-    # Required dashboard controls & KPI sections
-    for el_id in ("arcEffective", "arcHard", "daysSelect", "rootsInput", "refreshBtn", "copyMdBtn"):
+    # Required dashboard controls & KPI sections + Honest Hero Gauge (Hard Measured outer ring)
+    for el_id in (
+        "arcEffective",
+        "arcHard",
+        "daysSelect",
+        "rootsInput",
+        "refreshBtn",
+        "copyMdBtn",
+        "hardEfficiency",
+        "kindBreakdown",
+    ):
         assert f'id="{el_id}"' in html
+    assert 'id="arcHard" d="M 22 106 A 78 78' in html
+    assert 'id="arcEffective" d="M 40 106 A 60 60' in html
+    assert "Hard Measured" in html
+    assert "x window" in html
+    assert "tok/run emitted" in html
+    assert "CLI noise blocked" in html
+    assert "check/build/diff" in html
 
     # Verify the inlined ES module parses cleanly with zero syntax corruption (e.g. $` expansion)
     m = re.search(r'<script type="module">(.*?)</script>', html, re.S)
@@ -207,3 +223,68 @@ def test_mcp_stdio_protocol_entrypoints_visibility_and_cli_fallbacks(tmp_path: P
     assert not md_res.get("isError")
     assert "img.shields.io/badge/Stdout%20Compression-" in md_res["structuredContent"]["markdown"]
     assert md_res["content"][0]["text"] == md_res["structuredContent"]["markdown"]
+
+
+def test_multi_kind_telemetry_payload_and_plain_summary(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_multi"
+    ws.mkdir()
+
+    prism_gain.log_event(
+        ws, tool="bb_test", target="tests/test_core.py", raw_bytes=8000, emitted_bytes=48,
+        exit_code=0, kind="test"
+    )
+    prism_gain.log_event(
+        ws, tool="bb_test", target="mypy scripts", raw_bytes=4000, emitted_bytes=52,
+        exit_code=0, kind="typecheck"
+    )
+    prism_gain.log_event(
+        ws, tool="bb_test", target="ruff check .", raw_bytes=2000, emitted_bytes=56,
+        exit_code=1, first_fail_id="scripts/secret.py:5", kind="lint"
+    )
+    prism_gain.log_event(
+        ws, tool="bb_recall", target="scripts/secret.py:5", raw_bytes=600, emitted_bytes=40,
+        max_lines=20, kind="lint"
+    )
+    prism_gain.log_event(
+        ws, tool="bb_test", target="git diff --exit-code", raw_bytes=6000, emitted_bytes=44,
+        exit_code=1, first_fail_id="diff", kind="diff"
+    )
+
+    responses = _rpc_session(
+        SERVER_PY,
+        ws,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "open_prism_telemetry", "arguments": {"days": 0}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "export_prism_markdown", "arguments": {"days": 0}}},
+        ],
+    )
+    by_id = {r["id"]: r["result"] for r in responses}
+
+    open_res = by_id[1]
+    assert not open_res.get("isError")
+    metrics = open_res["structuredContent"]["metrics"]
+    stdout_m = metrics["stdout"]
+    assert stdout_m["bb_test_runs"] == 4
+    assert stdout_m["avg_emitted_tokens_per_run"] == 15.0  # (12+13+14+11 + 10 recall) / 4
+    assert set(stdout_m["by_kind"].keys()) == {"test", "typecheck", "lint", "diff"}
+    assert stdout_m["kind_groups"]["test"]["runs"] == 1
+    assert stdout_m["kind_groups"]["check_build_diff"]["runs"] == 3
+    assert (
+        stdout_m["kind_groups"]["test"]["net_saved_tokens"]
+        + stdout_m["kind_groups"]["check_build_diff"]["net_saved_tokens"]
+        == metrics["runway"]["hard_measured_tokens"]
+    )
+    # Quality guardrail excludes `diff`
+    assert metrics["quality_guardrail"]["total_runs"] == 3
+    assert metrics["quality_guardrail"]["pass_runs"] == 2
+
+    cli_text = open_res["content"][0]["text"]
+    assert "~15 tok/run emitted · 98.8% CLI noise blocked" in cli_text
+    assert "test: 1 run (" in cli_text
+    assert "check/build/diff: 3 runs (" in cli_text
+
+    md_text = by_id[2]["structuredContent"]["markdown"]
+    assert "| **Hard Measured Runway** |" in md_text
+    assert "~15 tok/run emitted · 98.8% CLI noise blocked" in md_text
+    assert "check/build/diff: 3 runs (" in md_text
+    assert "scripts/secret.py" not in md_text

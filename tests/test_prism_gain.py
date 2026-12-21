@@ -126,20 +126,22 @@ def test_repo_graph_canary_capped_offload_and_10min_dedup(tmp_path: Path) -> Non
         conn.close()
 
     assert len(rows) == 3
-    schema_sz = (tmp_path / "core" / "schema.py").stat().st_size
-    canary_sz = (tmp_path / "plugins" / "p01.py").stat().st_size
+    schema_sz = min((tmp_path / "core" / "schema.py").stat().st_size, prism_gain.SLICE_CAP_BYTES)
+    canary_sz = min((tmp_path / "plugins" / "p01.py").stat().st_size, prism_gain.SLICE_CAP_BYTES)
     assert rows[0][0] == "impact"
     assert rows[0][1] == 11
     assert rows[0][2] > schema_sz + canary_sz * 5  # Full corpus scanned
     assert rows[0][3] == schema_sz + canary_sz  # Collapsed pool capped to 1 canary!
-    assert rows[2][0] == "write_map"
+    assert rows[2][0] == "write-map"
     assert rows[2][3] == 0
 
     metrics = prism_gain.compute_metrics([("ws", db_path)], days=0)
     assert metrics["ast_offload"]["calls"] == 3
+    assert metrics["ast_offload"]["write_map_calls"] == 1
     assert metrics["ast_offload"]["dedup_skipped"] == 1
-    assert metrics["ast_offload"]["deduped_neighborhood_tokens"] == prism_gain.est_tokens(
-        schema_sz + canary_sz
+    assert metrics["ast_offload"]["files_deduped"] == 2
+    assert metrics["ast_offload"]["deduped_neighborhood_tokens"] == (
+        prism_gain.est_tokens(schema_sz) + prism_gain.est_tokens(canary_sz)
     )
 
 
@@ -356,3 +358,423 @@ def test_end_to_end_bb_show_triggers_deep_recall_via_canonical_id(tmp_path: Path
     assert m["recall_health"]["recalls"] == 2
     assert m["recall_health"]["deep_recalls"] == 1
     assert m["recall_health"]["deep_recall_rate_pct"] == 50.0
+
+
+def test_slice_cap_12kb_and_30min_file_level_session_dedup(tmp_path: Path) -> None:
+    (tmp_path / "core").mkdir()
+    # 48 KB monolith (> 12 KB slice cap, < 512 KB file cap)
+    (tmp_path / "core" / "hub.py").write_text(
+        "def shared() -> int:\n    return 1\n" + ("# monolith line padding\n" * 2000),
+        encoding="utf-8",
+    )
+    (tmp_path / "svc").mkdir()
+    (tmp_path / "svc" / "a.py").write_text(
+        "from core.hub import shared\ndef fa() -> int:\n    return shared()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "svc" / "b.py").write_text(
+        "from core.hub import shared\ndef fb() -> int:\n    return shared()\n",
+        encoding="utf-8",
+    )
+
+    p1 = _run_script("repo_graph.py", tmp_path, "--impact", "svc/a.py")
+    assert p1.returncode == 0
+    p2 = _run_script("repo_graph.py", tmp_path, "--impact", "svc/b.py")
+    assert p2.returncode == 0
+
+    db_path = tmp_path / ".blackbox" / "prism_metrics.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        meta_rows = conn.execute(
+            "SELECT target, neighborhood_bytes, meta_json FROM events ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert len(meta_rows) == 2
+    a_sz = (tmp_path / "svc" / "a.py").stat().st_size
+    b_sz = (tmp_path / "svc" / "b.py").stat().st_size
+    # Each call credits core/hub.py at most 12,000 bytes (not 48,000)
+    assert meta_rows[0][1] == a_sz + 12_000
+    assert meta_rows[1][1] == b_sz + 12_000
+    # Privacy: meta_json stores path hashes, never raw filenames
+    assert "hub.py" not in meta_rows[0][2]
+    assert "credited_files" in meta_rows[0][2]
+
+    # At read time, core/hub.py is deduplicated across svc/a.py and svc/b.py within 30 min!
+    m = prism_gain.compute_metrics([("ws", db_path)], days=0)
+    assert m["ast_offload"]["unique_files_credited"] == 3  # a.py, b.py, hub.py (once!)
+    assert m["ast_offload"]["files_deduped"] == 1  # hub.py deduped on second query
+    expected_tok = (
+        prism_gain.est_tokens(12_000)
+        + prism_gain.est_tokens(a_sz)
+        + prism_gain.est_tokens(b_sz)
+    )
+    assert m["ast_offload"]["deduped_neighborhood_tokens"] == expected_tok
+
+    # A query > 30 minutes later starts a fresh session window and credits hub.py again
+    hub_meta = json.loads(meta_rows[0][2])
+    prism_gain.log_event(
+        tmp_path,
+        tool="repo_graph",
+        mode="impact",
+        target="svc/a.py",
+        emitted_bytes=100,
+        files_scanned=3,
+        corpus_bytes=50_000,
+        neighborhood_bytes=a_sz + 12_000,
+        meta_json=hub_meta,
+        ts=float(
+            sqlite3.connect(str(db_path)).execute("SELECT MAX(ts) FROM events").fetchone()[0]
+        )
+        + 1900.0,
+    )
+    m2 = prism_gain.compute_metrics([("ws", db_path)], days=0)
+    assert m2["ast_offload"]["unique_files_credited"] == 5
+
+
+def test_write_map_and_historical_write_map_excluded_from_runway(tmp_path: Path) -> None:
+    db_path = tmp_path / ".blackbox" / "prism_metrics.db"
+    t0 = 1_700_000_000.0
+    prism_gain.log_event(
+        tmp_path,
+        tool="bb_test",
+        target="tests/test_x.py",
+        raw_bytes=4000,
+        emitted_bytes=40,
+        exit_code=0,
+        ts=t0,
+    )
+    # Both current "write-map" and historical "write_map" with inflated bytes must be ignored in runway
+    prism_gain.log_event(
+        tmp_path,
+        tool="repo_graph",
+        mode="write-map",
+        target=".agents/rules/module-map.md",
+        emitted_bytes=60,
+        files_scanned=50,
+        corpus_bytes=400_000,
+        neighborhood_bytes=0,
+        ts=t0 + 10,
+    )
+    prism_gain.log_event(
+        tmp_path,
+        tool="repo_graph",
+        mode="write_map",
+        target=".agents/rules/module-map.md",
+        emitted_bytes=500,
+        files_scanned=50,
+        corpus_bytes=400_000,
+        neighborhood_bytes=999_999,
+        ts=t0 + 20,
+    )
+
+    m = prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 100)
+    assert m["ast_offload"]["write_map_calls"] == 2
+    assert m["ast_offload"]["corpus_tokens"] == 200_000  # CPU scan stats preserved
+    assert m["ast_offload"]["deduped_neighborhood_tokens"] == 0
+    assert m["ast_offload"]["digest_emitted_tokens"] == 0
+    assert m["ast_offload"]["net_offload_tokens"] == 0
+    assert m["runway"]["estimated_effective_tokens"] == m["runway"]["hard_measured_tokens"]
+
+
+def test_legacy_db_without_meta_json_migrates_cleanly(tmp_path: Path) -> None:
+    db_path = tmp_path / ".blackbox" / "prism_metrics.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            tool TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT '',
+            target TEXT NOT NULL DEFAULT '',
+            raw_bytes INTEGER NOT NULL DEFAULT 0,
+            emitted_bytes INTEGER NOT NULL DEFAULT 0,
+            exit_code INTEGER,
+            elapsed_ms INTEGER NOT NULL DEFAULT 0,
+            max_lines INTEGER,
+            files_scanned INTEGER,
+            corpus_bytes INTEGER,
+            neighborhood_bytes INTEGER,
+            first_fail_id TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO events (ts, tool, mode, target, emitted_bytes, corpus_bytes, neighborhood_bytes) "
+        "VALUES (1700000000.0, 'repo_graph', 'write_map', 'map', 48, 200000, 999999);"
+    )
+    conn.commit()
+    conn.close()
+
+    # Read before migration works and excludes historical write_map
+    m_pre = prism_gain.compute_metrics([("ws", db_path)], days=0)
+    assert m_pre["ast_offload"]["net_offload_tokens"] == 0
+
+    # Writing a new event auto-migrates meta_json cleanly
+    prism_gain.log_event(
+        tmp_path,
+        tool="repo_graph",
+        mode="impact",
+        target="a.py",
+        emitted_bytes=80,
+        corpus_bytes=4000,
+        neighborhood_bytes=4000,
+        meta_json={"slice_cap_bytes": 12000, "credited_files": [{"h": "abc123", "b": 4000}]},
+    )
+    m_post = prism_gain.compute_metrics([("ws", db_path)], days=0)
+    assert m_post["ast_offload"]["unique_files_credited"] == 1
+    assert m_post["ast_offload"]["deduped_neighborhood_tokens"] == 1000
+
+
+def test_legacy_db_pre_kind_migration_and_zero_data_loss(tmp_path: Path) -> None:
+    db_path = tmp_path / ".blackbox" / "prism_metrics.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = 1_700_000_000.0
+    conn = sqlite3.connect(str(db_path))
+    # Pre-`kind` schema (has meta_json, lacks kind column)
+    conn.execute(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            tool TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT '',
+            target TEXT NOT NULL DEFAULT '',
+            raw_bytes INTEGER NOT NULL DEFAULT 0,
+            emitted_bytes INTEGER NOT NULL DEFAULT 0,
+            exit_code INTEGER,
+            elapsed_ms INTEGER NOT NULL DEFAULT 0,
+            max_lines INTEGER,
+            files_scanned INTEGER,
+            corpus_bytes INTEGER,
+            neighborhood_bytes INTEGER,
+            first_fail_id TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO events (ts, tool, target, raw_bytes, emitted_bytes, exit_code) "
+        "VALUES (?, 'bb_test', 'tests/legacy_a.py', 8000, 80, 0);",
+        (t0,),
+    )
+    conn.execute(
+        "INSERT INTO events (ts, tool, target, raw_bytes, emitted_bytes, exit_code, first_fail_id) "
+        "VALUES (?, 'bb_test', 'tests/legacy_b.py', 4000, 120, 1, 'tests/legacy_b.py::test_x');",
+        (t0 + 10,),
+    )
+    conn.execute(
+        "INSERT INTO events (ts, tool, target, raw_bytes, emitted_bytes, max_lines) "
+        "VALUES (?, 'bb_recall', 'tests/legacy_b.py::test_x', 2000, 200, 40);",
+        (t0 + 20,),
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Pre-migration read succeeds without mutating DB schema and defaults legacy rows to 'test'
+    m_pre = prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 100)
+    assert m_pre["total_events"] == 3
+    assert m_pre["stdout"]["bb_test_runs"] == 2
+    assert m_pre["stdout"]["raw_tokens"] == 3000
+    assert m_pre["stdout"]["emitted_tokens"] == 100  # 20 + 30 + 50 recall
+    assert m_pre["stdout"]["net_saved_tokens"] == 2900
+    assert m_pre["stdout"]["avg_emitted_tokens_per_run"] == 50.0
+    assert list(m_pre["stdout"]["by_kind"].keys()) == ["test"]
+    assert m_pre["stdout"]["kind_groups"]["test"]["runs"] == 2
+    assert m_pre["stdout"]["kind_groups"]["test"]["net_saved_tokens"] == 2900
+    assert m_pre["stdout"]["kind_groups"]["check_build_diff"]["runs"] == 0
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        pre_cols = {row[1] for row in conn.execute("PRAGMA table_info(events);").fetchall()}
+        assert "kind" not in pre_cols  # Read path must remain strictly read-only
+    finally:
+        conn.close()
+
+    # 2. Writing new events auto-migrates `kind` idempotently with zero data loss
+    prism_gain.log_event(
+        tmp_path,
+        tool="bb_test",
+        target="mypy scripts",
+        raw_bytes=4000,
+        emitted_bytes=40,
+        exit_code=0,
+        kind="typecheck",
+        ts=t0 + 30,
+    )
+    prism_gain.log_event(
+        tmp_path,
+        tool="bb_test",
+        target="ruff check .",
+        raw_bytes=2000,
+        emitted_bytes=40,
+        exit_code=0,
+        kind="lint",
+        ts=t0 + 40,
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        post_cols = {row[1] for row in conn.execute("PRAGMA table_info(events);").fetchall()}
+        assert "kind" in post_cols
+        rows = conn.execute("SELECT tool, target, kind FROM events ORDER BY id").fetchall()
+        assert len(rows) == 5
+        assert rows[0] == ("bb_test", "tests/legacy_a.py", "test")
+        assert rows[1] == ("bb_test", "tests/legacy_b.py", "test")
+        assert rows[2] == ("bb_recall", "tests/legacy_b.py::test_x", "test")
+        assert rows[3] == ("bb_test", "mypy scripts", "typecheck")
+        assert rows[4] == ("bb_test", "ruff check .", "lint")
+        # Also verify empty/NULL kind fallback in _load_events
+        conn.execute(
+            "INSERT INTO events (ts, tool, target, raw_bytes, emitted_bytes, exit_code, kind) "
+            "VALUES (?, 'bb_test', 'tests/empty_kind.py', 400, 40, 0, '');",
+            (t0 + 50,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    m_post = prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 100)
+    assert m_post["total_events"] == 6
+    assert m_post["stdout"]["by_kind"]["test"]["runs"] == 3  # 2 legacy + 1 empty-kind fallback
+    assert m_post["stdout"]["by_kind"]["typecheck"]["runs"] == 1
+    assert m_post["stdout"]["by_kind"]["lint"]["runs"] == 1
+    assert m_post["stdout"]["kind_groups"]["check_build_diff"]["runs"] == 2
+    assert (
+        sum(v["net_saved_tokens"] for v in m_post["stdout"]["by_kind"].values())
+        == m_post["runway"]["hard_measured_tokens"]
+    )
+
+
+def test_multi_kind_breakdown_and_diff_guardrail_exclusion(tmp_path: Path) -> None:
+    db_path = tmp_path / ".blackbox" / "prism_metrics.db"
+    t0 = 1_700_000_000.0
+
+    # 1. `test` fail -> recall -> pass (1-shot recovery)
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="src/mod.py", raw_bytes=8000, emitted_bytes=80,
+        exit_code=1, first_fail_id="src/mod.py::test_fn", kind="test", ts=t0
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_recall", target="src/mod.py::test_fn", raw_bytes=1200, emitted_bytes=200,
+        max_lines=40, kind="test", ts=t0 + 5
+    )
+    # 2. `lint` fails on the EXACT SAME target string ("src/mod.py")
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="src/mod.py", raw_bytes=4000, emitted_bytes=80,
+        exit_code=1, first_fail_id="src/mod.py:12", kind="lint", ts=t0 + 10
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_recall", target="src/mod.py:12", raw_bytes=800, emitted_bytes=120,
+        max_lines=20, kind="lint", ts=t0 + 15
+    )
+    # 3. `test` passes on "src/mod.py" -> resolves `test` episode ONLY, must NOT resolve `lint`!
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="src/mod.py", raw_bytes=8000, emitted_bytes=40,
+        exit_code=0, kind="test", ts=t0 + 20
+    )
+    # 4. `typecheck`, `build`, `cmd` pass
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="mypy src", raw_bytes=6000, emitted_bytes=40,
+        exit_code=0, kind="typecheck", ts=t0 + 30
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="npm run build", raw_bytes=10_000, emitted_bytes=60,
+        exit_code=0, kind="build", ts=t0 + 40
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="python check.py", raw_bytes=2000, emitted_bytes=40,
+        exit_code=0, kind="cmd", ts=t0 + 50
+    )
+    # 5. `diff` runs (exit_code=1 and exit_code=0) -> counted in stdout/runway, EXCLUDED from quality_guardrail!
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="git diff --exit-code", raw_bytes=12_000, emitted_bytes=60,
+        exit_code=1, first_fail_id="diff_changed", kind="diff", ts=t0 + 60
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="git diff --stat", raw_bytes=4000, emitted_bytes=40,
+        exit_code=0, kind="diff", ts=t0 + 70
+    )
+
+    m = prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 200)
+    s = m["stdout"]
+    q = m["quality_guardrail"]
+    w = m["runway"]
+
+    # Total stdout includes ALL 8 bb_test runs (including both diff runs) + both recalls
+    assert s["bb_test_runs"] == 8
+    assert s["raw_tokens"] == 13_500  # (8000+4000+8000+6000+10000+2000+12000+4000) // 4
+    assert s["bb_test_emitted_tokens"] == 110  # 20+20+10+10+15+10+15+10
+    assert s["recall_emitted_tokens"] == 80  # 50 (test) + 30 (lint)
+    assert s["emitted_tokens"] == 190
+    assert s["net_saved_tokens"] == 13_310
+    assert s["avg_emitted_tokens_per_run"] == round(190 / 8, 1)  # 23.8
+    assert w["hard_measured_tokens"] == 13_310
+
+    # Per-kind attribution: recall subtracted from its matching kind
+    by_kind = s["by_kind"]
+    assert list(by_kind.keys()) == ["test", "typecheck", "lint", "build", "diff", "cmd"]
+    assert by_kind["test"] == {
+        "runs": 2,
+        "raw_tokens": 4000,
+        "emitted_tokens": 80,  # 20 + 10 + 50 recall
+        "net_saved_tokens": 3920,
+        "compression_pct": 98.0,
+    }
+    assert by_kind["lint"] == {
+        "runs": 1,
+        "raw_tokens": 1000,
+        "emitted_tokens": 50,  # 20 + 30 recall
+        "net_saved_tokens": 950,
+        "compression_pct": 95.0,
+    }
+    assert by_kind["diff"] == {
+        "runs": 2,
+        "raw_tokens": 4000,
+        "emitted_tokens": 25,  # 15 + 10
+        "net_saved_tokens": 3975,
+        "compression_pct": 99.38,
+    }
+    assert sum(v["net_saved_tokens"] for v in by_kind.values()) == w["hard_measured_tokens"]
+
+    # Kind groups conservation
+    kg = s["kind_groups"]
+    assert kg["test"] == by_kind["test"]
+    assert kg["check_build_diff"]["runs"] == 6
+    assert kg["check_build_diff"]["raw_tokens"] == 9500
+    assert kg["check_build_diff"]["emitted_tokens"] == 110
+    assert kg["check_build_diff"]["net_saved_tokens"] == 9390
+    assert kg["test"]["net_saved_tokens"] + kg["check_build_diff"]["net_saved_tokens"] == w["hard_measured_tokens"]
+
+    # Quality guardrail: excludes the 2 `diff` runs AND isolates `(kind, target)` episodes!
+    assert q["total_runs"] == 6  # 8 total - 2 diff
+    assert q["pass_runs"] == 4  # test pass + typecheck + build + cmd (diff pass excluded)
+    assert q["pass_rate_pct"] == 66.67
+    assert q["one_shot_recoveries"] == 1  # test on src/mod.py resolved
+    assert q["multi_shot_recoveries"] == 0
+    assert q["open_episodes"] == 1  # lint on src/mod.py still open; diff exit_code=1 ignored!
+
+    # Terminal and Markdown renderers include efficiency sub-label & test vs check/build/diff breakdown
+    term = prism_gain.render_terminal(m)
+    assert "~24 tok/run emitted · 98.6% CLI noise blocked" in term
+    assert "test: 2 runs (3,920 tok, 98.0%)" in term
+    assert "check/build/diff: 6 runs (9,390 tok, 98.8%)" in term
+
+    md = prism_gain.render_markdown(m)
+    assert "img.shields.io/badge/Stdout%20Compression-" in md
+    assert "img.shields.io/badge/Hard%20Runway%20Preserved-" in md
+    assert "img.shields.io/badge/Deep%20Recall%20Rate-" in md
+    assert "| **Hard Measured Runway** |" in md
+    assert "~24 tok/run emitted · 98.6% CLI noise blocked" in md
+    assert "test: 2 runs (3,920 tok, 98.0%)" in md
+    assert "check/build/diff: 6 runs (9,390 tok, 98.8%)" in md
+    # Privacy: zero file paths or command targets leaked into Markdown
+    assert "src/mod.py" not in md
+    assert "mypy" not in md
+    assert "git diff" not in md
+    # Markdown table rows remain strictly 3 columns (4 pipes each)
+    for row in [ln for ln in md.splitlines() if ln.startswith("| **")]:
+        assert row.count("|") == 4, f"Broken Markdown table row: {row}"

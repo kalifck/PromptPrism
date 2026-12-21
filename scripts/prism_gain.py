@@ -33,9 +33,15 @@ from urllib.parse import quote
 DEFAULT_DAYS = 7
 DEFAULT_WINDOW = 500_000
 DEEP_RECALL_WINDOW_S = 600.0  # 10 minutes
-AST_DEDUP_WINDOW_S = 600.0  # 10 minutes
+AST_DEDUP_WINDOW_S = 600.0  # 10 minutes (legacy target-level fallback)
+AST_FILE_SESSION_WINDOW_S = 1800.0  # 30 minutes (file-level path-hash session dedup)
+SLICE_CAP_BYTES = 12_000  # ~3,000 tokens per credited file
 EPISODE_GAP_S = 1800.0  # 30 minutes
 BUSY_TIMEOUT_MS = 300
+
+WRITE_MAP_MODES = frozenset({"write-map", "write_map"})
+IMPACT_LOCK_MODES = frozenset({"impact", "lock-check", "lock_check"})
+VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd")
 
 OPT_OUT_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -55,12 +61,21 @@ SCHEMA_STATEMENTS = (
         files_scanned INTEGER,
         corpus_bytes INTEGER,
         neighborhood_bytes INTEGER,
-        first_fail_id TEXT NOT NULL DEFAULT ''
+        first_fail_id TEXT NOT NULL DEFAULT '',
+        meta_json TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'test'
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);",
     "CREATE INDEX IF NOT EXISTS idx_events_tool_ts ON events(tool, ts);",
 )
+
+
+def _normalize_kind(kind: str | None) -> str:
+    if kind is None:
+        return "test"
+    cleaned = str(kind).strip().lower()
+    return cleaned or "test"
 
 
 def metrics_enabled() -> bool:
@@ -96,6 +111,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 def _ensure_schema_in_tx(conn: sqlite3.Connection) -> None:
     for stmt in SCHEMA_STATEMENTS:
         conn.execute(stmt)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(events);").fetchall()}
+    if "meta_json" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN meta_json TEXT NOT NULL DEFAULT '';")
+    if "kind" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN kind TEXT NOT NULL DEFAULT 'test';")
 
 
 def log_event(
@@ -113,6 +133,8 @@ def log_event(
     corpus_bytes: int | None = None,
     neighborhood_bytes: int | None = None,
     first_fail_id: str = "",
+    meta_json: str | dict[str, Any] | None = None,
+    kind: str = "test",
     ts: float | None = None,
     db_path: Path | None = None,
 ) -> None:
@@ -122,6 +144,13 @@ def log_event(
     try:
         path = db_path.resolve() if db_path is not None else default_db_path(root)
         now = float(time.time() if ts is None else ts)
+        if meta_json is None:
+            meta_str = ""
+        elif isinstance(meta_json, str):
+            meta_str = meta_json
+        else:
+            meta_str = json.dumps(meta_json, separators=(",", ":"), sort_keys=True)
+        kind_str = _normalize_kind(kind)
         params = (
             now,
             str(tool),
@@ -136,6 +165,8 @@ def log_event(
             None if corpus_bytes is None else int(corpus_bytes),
             None if neighborhood_bytes is None else int(neighborhood_bytes),
             str(first_fail_id),
+            meta_str,
+            kind_str,
         )
         for attempt in range(3):
             conn: sqlite3.Connection | None = None
@@ -148,8 +179,8 @@ def log_event(
                     INSERT INTO events (
                         ts, tool, mode, target, raw_bytes, emitted_bytes,
                         exit_code, elapsed_ms, max_lines, files_scanned,
-                        corpus_bytes, neighborhood_bytes, first_fail_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        corpus_bytes, neighborhood_bytes, first_fail_id, meta_json, kind
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     params,
                 )
@@ -192,10 +223,13 @@ class _EventRow:
     corpus_bytes: int | None
     neighborhood_bytes: int | None
     first_fail_id: str
+    meta_json: str = ""
+    kind: str = "test"
 
 
 @dataclass
 class _OpenEpisode:
+    kind: str
     target: str
     fail_count: int
     first_fail_id: str
@@ -215,12 +249,15 @@ def _load_events(db_paths: list[tuple[str, Path]], since_ts: float | None) -> li
             ).fetchone()
             if not exists:
                 continue
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(events);").fetchall()}
+            meta_expr = "meta_json" if "meta_json" in cols else "''"
+            kind_expr = "kind" if "kind" in cols else "'test'"
             if since_ts is not None:
                 cur = conn.execute(
-                    """
+                    f"""
                     SELECT id, ts, tool, mode, target, raw_bytes, emitted_bytes,
                            exit_code, elapsed_ms, max_lines, files_scanned,
-                           corpus_bytes, neighborhood_bytes, first_fail_id
+                           corpus_bytes, neighborhood_bytes, first_fail_id, {meta_expr}, {kind_expr}
                     FROM events
                     WHERE ts >= ?
                     ORDER BY ts ASC, id ASC;
@@ -229,10 +266,10 @@ def _load_events(db_paths: list[tuple[str, Path]], since_ts: float | None) -> li
                 )
             else:
                 cur = conn.execute(
-                    """
+                    f"""
                     SELECT id, ts, tool, mode, target, raw_bytes, emitted_bytes,
                            exit_code, elapsed_ms, max_lines, files_scanned,
-                           corpus_bytes, neighborhood_bytes, first_fail_id
+                           corpus_bytes, neighborhood_bytes, first_fail_id, {meta_expr}, {kind_expr}
                     FROM events
                     ORDER BY ts ASC, id ASC;
                     """
@@ -255,6 +292,8 @@ def _load_events(db_paths: list[tuple[str, Path]], since_ts: float | None) -> li
                         corpus_bytes=None if rec[11] is None else int(rec[11]),
                         neighborhood_bytes=None if rec[12] is None else int(rec[12]),
                         first_fail_id=str(rec[13] or ""),
+                        meta_json=str(rec[14] or ""),
+                        kind=_normalize_kind(rec[15]),
                     )
                 )
         finally:
@@ -284,6 +323,18 @@ def _matches_fail_prefix(pass_target: str, fail_id: str) -> bool:
     return False
 
 
+def _build_kind_bucket(runs: int, raw_tokens: int, emitted_tokens: int) -> dict[str, Any]:
+    net_saved = raw_tokens - emitted_tokens
+    comp_pct = None if raw_tokens == 0 else round((net_saved / raw_tokens) * 100.0, 2)
+    return {
+        "runs": runs,
+        "raw_tokens": raw_tokens,
+        "emitted_tokens": emitted_tokens,
+        "net_saved_tokens": net_saved,
+        "compression_pct": comp_pct,
+    }
+
+
 def compute_metrics(
     db_paths: list[tuple[str, Path]],
     *,
@@ -300,7 +351,8 @@ def compute_metrics(
     bb_recalls = [e for e in events if e.tool == "bb_recall"]
     repo_graphs = [e for e in events if e.tool == "repo_graph"]
 
-    # --- (a) Stdout Compression (Exact Net Accounting) ---
+    # --- (a) Stdout Compression (Exact Net Accounting across ALL bb_test kinds) ---
+    bb_total_runs = len(bb_tests)
     bb_raw_bytes = sum(e.raw_bytes for e in bb_tests)
     bb_emitted_bytes = sum(e.emitted_bytes for e in bb_tests)
     recall_emitted_bytes = sum(e.emitted_bytes for e in bb_recalls)
@@ -316,26 +368,109 @@ def compute_metrics(
     stdout_compression_pct = (
         None if bb_raw_tokens == 0 else (hard_net_saved_tokens / bb_raw_tokens) * 100.0
     )
+    avg_emitted_tokens_per_run = (
+        None if bb_total_runs == 0 else round(total_stdout_emitted_tokens / bb_total_runs, 1)
+    )
 
-    # --- (b) AST Offload Dividend (with 10-min dedup per workspace/mode/target) ---
+    # Per-kind and grouped physical ground-truth accounting (including matching bb_recall spend)
+    kind_acc: dict[str, list[int]] = {}  # kind -> [runs, raw_tokens, emitted_tokens]
+    for e in bb_tests:
+        k = _normalize_kind(e.kind)
+        slot = kind_acc.setdefault(k, [0, 0, 0])
+        slot[0] += 1
+        slot[1] += est_tokens(e.raw_bytes)
+        slot[2] += est_tokens(e.emitted_bytes)
+    for e in bb_recalls:
+        k = _normalize_kind(e.kind)
+        slot = kind_acc.setdefault(k, [0, 0, 0])
+        slot[2] += est_tokens(e.emitted_bytes)
+
+    ordered_kinds = [k for k in VALID_KINDS if k in kind_acc] + sorted(
+        k for k in kind_acc if k not in VALID_KINDS
+    )
+    by_kind = {
+        k: _build_kind_bucket(kind_acc[k][0], kind_acc[k][1], kind_acc[k][2])
+        for k in ordered_kinds
+    }
+
+    test_grp = [0, 0, 0]
+    other_grp = [0, 0, 0]
+    for k, (runs_k, raw_k, emit_k) in kind_acc.items():
+        grp = test_grp if k in ("", "test") else other_grp
+        grp[0] += runs_k
+        grp[1] += raw_k
+        grp[2] += emit_k
+    kind_groups = {
+        "test": _build_kind_bucket(test_grp[0], test_grp[1], test_grp[2]),
+        "check_build_diff": _build_kind_bucket(other_grp[0], other_grp[1], other_grp[2]),
+    }
+
+    # --- (b) AST Offload Dividend (slice-capped, 30-min file-level dedup, write-map excluded) ---
     ast_calls = len(repo_graphs)
     ast_files_scanned_total = sum(e.files_scanned or 0 for e in repo_graphs)
     ast_corpus_tokens = sum(est_tokens(e.corpus_bytes) for e in repo_graphs)
-    ast_emitted_tokens = sum(est_tokens(e.emitted_bytes) for e in repo_graphs)
+    ast_emitted_tokens = 0
+    write_map_calls = 0
 
-    last_ast_ts: dict[tuple[str, str, str], float] = {}
+    last_file_ts: dict[tuple[str, str], float] = {}
+    last_legacy_ts: dict[tuple[str, str, str], float] = {}
     ast_deduped_neighborhood_tokens = 0
     ast_dedup_skipped = 0
+    ast_unique_files_credited = 0
+    ast_files_deduped = 0
+
     for e in repo_graphs:
-        if e.mode in ("impact", "lock_check"):
+        if e.mode in WRITE_MAP_MODES:
+            # Rule-generation build step: keep corpus_bytes for CPU stats only; 0 runway impact.
+            write_map_calls += 1
+            continue
+        if e.mode not in IMPACT_LOCK_MODES:
+            continue
+
+        ast_emitted_tokens += est_tokens(e.emitted_bytes)
+        credited_list: list[Any] | None = None
+        if e.meta_json:
+            try:
+                parsed_meta = json.loads(e.meta_json)
+                if isinstance(parsed_meta, dict) and isinstance(
+                    parsed_meta.get("credited_files"), list
+                ):
+                    credited_list = parsed_meta["credited_files"]
+            except Exception:
+                credited_list = None
+
+        if credited_list is not None:
+            new_this_call = 0
+            for item in credited_list:
+                if isinstance(item, dict):
+                    f_hash = str(item.get("h") or item.get("path") or "")
+                    f_bytes = min(int(item.get("b", SLICE_CAP_BYTES) or 0), SLICE_CAP_BYTES)
+                else:
+                    f_hash = str(item)
+                    f_bytes = SLICE_CAP_BYTES
+                if not f_hash:
+                    continue
+                fkey = (e.workspace, f_hash)
+                prev_f = last_file_ts.get(fkey)
+                if prev_f is not None and 0.0 <= (e.ts - prev_f) <= AST_FILE_SESSION_WINDOW_S:
+                    ast_files_deduped += 1
+                else:
+                    ast_deduped_neighborhood_tokens += est_tokens(f_bytes)
+                    last_file_ts[fkey] = e.ts
+                    ast_unique_files_credited += 1
+                    new_this_call += 1
+            if len(credited_list) > 0 and new_this_call == 0:
+                ast_dedup_skipped += 1
+        else:
+            # Legacy rows without per-file hashes: 10-min target dedup with conservative slice cap.
             key = (e.workspace, e.mode, e.target)
-            prev = last_ast_ts.get(key)
+            prev = last_legacy_ts.get(key)
             if prev is not None and 0.0 <= (e.ts - prev) <= AST_DEDUP_WINDOW_S:
                 ast_dedup_skipped += 1
             else:
-                ast_deduped_neighborhood_tokens += est_tokens(e.neighborhood_bytes)
-                last_ast_ts[key] = e.ts
-        # write_map logs corpus_bytes for CPU scan stats, neighborhood_bytes=0 for runway
+                capped_legacy = min(int(e.neighborhood_bytes or 0), SLICE_CAP_BYTES)
+                ast_deduped_neighborhood_tokens += est_tokens(capped_legacy)
+                last_legacy_ts[key] = e.ts
 
     ast_net_offload_tokens = ast_deduped_neighborhood_tokens - ast_emitted_tokens
 
@@ -370,13 +505,15 @@ def compute_metrics(
     )
 
     # --- (d) Quality Guardrail (Pass Rate & Episode-Based 1-Shot Recovery) ---
-    bb_total_runs = len(bb_tests)
-    bb_pass_runs = sum(1 for e in bb_tests if e.exit_code == 0)
+    # Exclude `kind == "diff"` (inspection diffs are not pass/fail verification gates).
+    qg_tests = [e for e in bb_tests if _normalize_kind(e.kind) != "diff"]
+    qg_total_runs = len(qg_tests)
+    qg_pass_runs = sum(1 for e in qg_tests if e.exit_code == 0)
     pass_rate_pct = (
-        None if bb_total_runs == 0 else (bb_pass_runs / bb_total_runs) * 100.0
+        None if qg_total_runs == 0 else (qg_pass_runs / qg_total_runs) * 100.0
     )
 
-    open_by_ws: dict[str, dict[str, _OpenEpisode]] = defaultdict(dict)
+    open_by_ws: dict[str, dict[tuple[str, str], _OpenEpisode]] = defaultdict(dict)
     one_shot_recoveries = 0
     multi_shot_recoveries = 0
     open_episodes = 0
@@ -391,35 +528,38 @@ def compute_metrics(
             active.pop(k, None)
             open_episodes += 1
 
-    for e in bb_tests:
+    for e in qg_tests:
         if e.exit_code is None:
             continue
         ws = e.workspace
         _expire_stale(ws, e.ts)
         active = open_by_ws[ws]
+        e_kind = _normalize_kind(e.kind)
+        ep_key = (e_kind, e.target)
 
         if e.exit_code != 0:
-            if e.target in active:
-                ep = active[e.target]
+            if ep_key in active:
+                ep = active[ep_key]
                 ep.fail_count += 1
                 ep.last_ts = e.ts
                 if e.first_fail_id:
                     ep.first_fail_id = e.first_fail_id
             else:
-                active[e.target] = _OpenEpisode(
+                active[ep_key] = _OpenEpisode(
+                    kind=e_kind,
                     target=e.target,
                     fail_count=1,
                     first_fail_id=e.first_fail_id,
                     last_ts=e.ts,
                 )
         else:
-            # 1. Exact cmd_target resolution
-            resolved_keys: list[str] = []
-            if e.target in active:
-                resolved_keys.append(e.target)
-            # 2. Narrowed pytest PASS matching an open episode's first_fail_id prefix
+            # 1. Exact (kind, target) resolution
+            resolved_keys: list[tuple[str, str]] = []
+            if ep_key in active:
+                resolved_keys.append(ep_key)
+            # 2. Narrowed PASS matching an open episode's first_fail_id prefix within same kind
             for k, ep in list(active.items()):
-                if k in resolved_keys:
+                if k in resolved_keys or ep.kind != e_kind:
                     continue
                 if _matches_fail_prefix(e.target, ep.first_fail_id):
                     resolved_keys.append(k)
@@ -463,12 +603,18 @@ def compute_metrics(
             "compression_pct": None
             if stdout_compression_pct is None
             else round(stdout_compression_pct, 2),
+            "avg_emitted_tokens_per_run": avg_emitted_tokens_per_run,
+            "by_kind": by_kind,
+            "kind_groups": kind_groups,
         },
         "ast_offload": {
             "calls": ast_calls,
+            "write_map_calls": write_map_calls,
             "files_scanned": ast_files_scanned_total,
             "corpus_tokens": ast_corpus_tokens,
             "deduped_neighborhood_tokens": ast_deduped_neighborhood_tokens,
+            "unique_files_credited": ast_unique_files_credited,
+            "files_deduped": ast_files_deduped,
             "dedup_skipped": ast_dedup_skipped,
             "digest_emitted_tokens": ast_emitted_tokens,
             "net_offload_tokens": ast_net_offload_tokens,
@@ -491,8 +637,8 @@ def compute_metrics(
             else round(slice_ratio_pct, 2),
         },
         "quality_guardrail": {
-            "pass_runs": bb_pass_runs,
-            "total_runs": bb_total_runs,
+            "pass_runs": qg_pass_runs,
+            "total_runs": qg_total_runs,
             "pass_rate_pct": None if pass_rate_pct is None else round(pass_rate_pct, 2),
             "resolved_episodes": resolved_episodes,
             "one_shot_recoveries": one_shot_recoveries,
@@ -518,6 +664,38 @@ def _fmt_pct(val: float | None) -> str:
 
 def _fmt_int(val: int) -> str:
     return f"{val:,}"
+
+
+def _fmt_efficiency_label(stdout_metrics: dict[str, Any]) -> str:
+    avg = stdout_metrics.get("avg_emitted_tokens_per_run")
+    comp = stdout_metrics.get("compression_pct")
+    if avg is None:
+        avg_str = "N/A"
+    else:
+        avg_f = float(avg)
+        avg_str = (
+            f"~{int(round(avg_f)):,}"
+            if (avg_f >= 10.0 or avg_f.is_integer())
+            else f"~{avg_f:.1f}"
+        )
+    return f"{avg_str} tok/run emitted · {_fmt_pct(comp)} CLI noise blocked"
+
+
+def _fmt_kind_groups(stdout_metrics: dict[str, Any], *, sep: str = " | ") -> str:
+    groups = stdout_metrics.get("kind_groups") or {}
+    t = groups.get("test") or {}
+    c = groups.get("check_build_diff") or {}
+    t_runs = int(t.get("runs", 0))
+    c_runs = int(c.get("runs", 0))
+    t_saved = int(t.get("net_saved_tokens", 0))
+    c_saved = int(c.get("net_saved_tokens", 0))
+    return (
+        f"test: {t_runs} run{'s' if t_runs != 1 else ''} "
+        f"({_fmt_int(t_saved)} tok, {_fmt_pct(t.get('compression_pct'))})"
+        f"{sep}"
+        f"check/build/diff: {c_runs} run{'s' if c_runs != 1 else ''} "
+        f"({_fmt_int(c_saved)} tok, {_fmt_pct(c.get('compression_pct'))})"
+    )
 
 
 def _shields_escape(text: str) -> str:
@@ -548,6 +726,8 @@ def render_terminal(metrics: dict[str, Any]) -> str:
     )
 
     ev_lbl = "event" if metrics["total_events"] == 1 else "events"
+    eff_lbl = _fmt_efficiency_label(s)
+    kind_lbl = _fmt_kind_groups(s, sep=" | ")
     lines = [
         f"PromptPrism Context ROI Scorecard ({span} | {metrics['total_events']} {ev_lbl}{ws_tag})",
         "-" * 74,
@@ -556,10 +736,12 @@ def render_terminal(metrics: dict[str, Any]) -> str:
             f"emitted {_fmt_int(s['emitted_tokens'])} tok "
             f"(net {_fmt_int(s['net_saved_tokens'])} saved | {_fmt_pct(s['compression_pct'])})"
         ),
+        f"   CLI Efficiency     : {eff_lbl}",
+        f"   Kind Breakdown     : {kind_lbl}",
         (
             f"b) AST Offload        : corpus {_fmt_int(a['corpus_tokens'])} tok off-context "
-            f"({a['calls']} calls, {a['dedup_skipped']} deduped) | "
-            f"1-hop {_fmt_int(a['deduped_neighborhood_tokens'])} tok -> "
+            f"({a['calls']} calls, {a['files_deduped']} file-hits deduped) | "
+            f"slice-capped 1-hop {_fmt_int(a['deduped_neighborhood_tokens'])} tok -> "
             f"digest {_fmt_int(a['digest_emitted_tokens'])} tok"
         ),
         (
@@ -628,6 +810,8 @@ def render_markdown(metrics: dict[str, Any]) -> str:
 
     span = "all-time" if metrics["days"] <= 0 else f"last {metrics['days']}d"
     ev_lbl = "event" if metrics["total_events"] == 1 else "events"
+    eff_lbl = _fmt_efficiency_label(s)
+    kind_md = _fmt_kind_groups(s, sep=" · ")
     lines = [
         badges,
         "",
@@ -636,12 +820,12 @@ def render_markdown(metrics: dict[str, Any]) -> str:
         (
             f"| **Stdout Compression** | `{_fmt_pct(comp)}` | "
             f"`{_fmt_int(s['raw_tokens'])}` raw → `{_fmt_int(s['emitted_tokens'])}` emitted "
-            f"(`{_fmt_int(s['net_saved_tokens'])}` net tokens saved) |"
+            f"(`{_fmt_int(s['net_saved_tokens'])}` net tokens saved · {eff_lbl}) |"
         ),
         (
             f"| **AST Offload Dividend** | `{_fmt_int(a['net_offload_tokens'])}` net tok | "
             f"`{_fmt_int(a['corpus_tokens'])}` corpus off-context; "
-            f"`{_fmt_int(a['deduped_neighborhood_tokens'])}` deduped 1-hop → "
+            f"`{_fmt_int(a['deduped_neighborhood_tokens'])}` deduped 1-hop ({a['unique_files_credited']} files, {a['files_deduped']} deduped) → "
             f"`{_fmt_int(a['digest_emitted_tokens'])}` digest ({a['calls']} calls) |"
         ),
         (
@@ -656,7 +840,8 @@ def render_markdown(metrics: dict[str, Any]) -> str:
         ),
         (
             f"| **Hard Measured Runway** | `{w['hard_measured_pct']:.2f}%` | "
-            f"`{_fmt_int(w['hard_measured_tokens'])}` net stdout tokens / `{_fmt_int(w['window_tokens'])}` window |"
+            f"`{_fmt_int(w['hard_measured_tokens'])}` net stdout tokens / `{_fmt_int(w['window_tokens'])}` window "
+            f"({kind_md}) |"
         ),
         (
             f"| **Estimated Effective Runway** | `{w['estimated_effective_pct']:.2f}%` | "

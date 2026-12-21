@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Any
@@ -32,6 +34,8 @@ CACHE_VERSION = 1
 FANOUT_COLLAPSE_THRESHOLD = 8  # Strictly > 8 (i.e. 9+ modules)
 MAX_IMPACT_LINES = 34
 MAX_MAP_BYTES = 11_800  # Strictly < 12,000 bytes (platform hard ceiling: 24,000)
+MAX_SOURCE_FILE_BYTES = 512 * 1024  # 512 KB hard cap against giant data blobs
+SLICE_CAP_BYTES = 12_000  # ~3,000 tokens: realistic 150-250 line view_file slice
 
 SKIP_DIRS = frozenset(
     {
@@ -39,6 +43,7 @@ SKIP_DIRS = frozenset(
         ".hg",
         ".svn",
         ".blackbox",
+        ".worktrees",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",
@@ -54,6 +59,21 @@ SKIP_DIRS = frozenset(
         "site-packages",
     }
 )
+
+
+def _is_excluded_dir(name: str) -> bool:
+    low = name.lower()
+    return (
+        name in SKIP_DIRS
+        or low in SKIP_DIRS
+        or "venv" in low
+        or low.endswith(".egg-info")
+    )
+
+
+def _is_excluded_rel_path(rel_posix: str) -> bool:
+    parts = rel_posix.split("/")[:-1]
+    return any(_is_excluded_dir(p) for p in parts)
 
 RE_IMPORT = re.compile(r"^\s*import\s+([A-Za-z0-9_.,\s]+?)(?:\s+as\s+[A-Za-z0-9_]+)?\s*(?:#.*)?$")
 RE_FROM_IMPORT = re.compile(
@@ -395,18 +415,68 @@ class RepoGraph:
         self._load_couplings()
         self._detect_fanout_pools()
 
+    def _discover_git_python_files(self) -> list[tuple[str, Path]] | None:
+        """Return git-tracked *.py files when inside a Git repo, else None to trigger fallback."""
+        try:
+            chk = subprocess.run(
+                ["git", "-C", str(self.root), "rev-parse", "--is-inside-work-tree"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                shell=False,
+            )
+            if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+                return None
+
+            proc = subprocess.run(
+                ["git", "-C", str(self.root), "ls-files", "-z", "--", "*.py"],
+                capture_output=True,
+                timeout=10,
+                shell=False,
+            )
+            if proc.returncode != 0:
+                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+        raw_paths = [
+            p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p
+        ]
+        results: list[tuple[str, Path]] = []
+        for raw_rel in sorted(set(raw_paths)):
+            rel = raw_rel.replace("\\", "/")
+            if _is_excluded_rel_path(rel):
+                continue
+            full = self.root / rel
+            try:
+                if not full.is_file():
+                    continue
+                if full.stat().st_size > MAX_SOURCE_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            results.append((rel, full))
+        return results
+
     def _discover_python_files(self) -> list[tuple[str, Path]]:
+        git_files = self._discover_git_python_files()
+        if git_files is not None:
+            return git_files
+
         results: list[tuple[str, Path]] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d not in SKIP_DIRS and not d.endswith(".egg-info")
-            )
+            dirnames[:] = sorted(d for d in dirnames if not _is_excluded_dir(d))
             for fname in sorted(filenames):
                 if not fname.endswith(".py"):
                     continue
                 full = Path(dirpath) / fname
+                try:
+                    if full.stat().st_size > MAX_SOURCE_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
                 rel = full.relative_to(self.root).as_posix()
                 results.append((rel, full))
         return results
@@ -992,10 +1062,18 @@ class RepoGraph:
     def corpus_source_bytes(self) -> int:
         return sum(int(entry.get("size", 0) or 0) for entry in self.files.values())
 
-    def capped_neighborhood_bytes(self, file_set: set[str]) -> int:
-        """Sum bytes of files in `file_set`, capping each collapsed fan-out pool to 1 canary."""
+    def credited_neighborhood_slices(
+        self, file_set: set[str]
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Compute slice-capped 1-hop read credits (<= 12 KB/file, 1 canary per pool).
+
+        Returns `(total_capped_bytes, [{"h": sha256_16, "b": capped_bytes}, ...])`.
+        """
+        credited: list[dict[str, Any]] = []
         total = 0
         seen_pools: set[str] = set()
+        seen_files: set[str] = set()
+
         for f in sorted(file_set):
             if f not in self.files:
                 continue
@@ -1004,34 +1082,58 @@ class RepoGraph:
                 if pool_dir in seen_pools:
                     continue
                 seen_pools.add(pool_dir)
-                canary = self.pools[pool_dir]["canary"]
-                total += int(self.files.get(canary, {}).get("size", 0) or 0)
+                rep = self.pools[pool_dir]["canary"]
             else:
-                total += int(self.files[f].get("size", 0) or 0)
-        return total
+                rep = f
 
-    def impact_telemetry_meta(self, query: str) -> tuple[str, int]:
-        """Return (canonical_target, capped_1hop_neighborhood_bytes) for an --impact query."""
+            if rep in seen_files:
+                continue
+            seen_files.add(rep)
+            raw_sz = int(self.files.get(rep, {}).get("size", 0) or 0)
+            capped = min(raw_sz, SLICE_CAP_BYTES)
+            path_hash = hashlib.sha256(rep.encode("utf-8")).hexdigest()[:16]
+            credited.append({"h": path_hash, "b": capped})
+            total += capped
+        return (total, credited)
+
+    def impact_telemetry_meta(self, query: str) -> tuple[str, int, dict[str, Any]]:
+        """Return `(canonical_target, slice_capped_bytes, meta_dict)` for an `--impact` query."""
         matched_files, sym_filter = self.resolve_query(query)
         if not matched_files:
-            return (_norm_rel(query, self.root), 0)
+            return (
+                _norm_rel(query, self.root),
+                0,
+                {"slice_cap_bytes": SLICE_CAP_BYTES, "credited_files": []},
+            )
         primary = matched_files[0]
         canonical = f"{primary}::{sym_filter}" if sym_filter else primary
         neighborhood: set[str] = set(matched_files)
         for f in matched_files:
             neighborhood.update(self.imported_by.get(f, set()))
             neighborhood.update(self.imports_map.get(f, set()))
-        return (canonical, self.capped_neighborhood_bytes(neighborhood))
+        total_bytes, credited = self.credited_neighborhood_slices(neighborhood)
+        return (
+            canonical,
+            total_bytes,
+            {"slice_cap_bytes": SLICE_CAP_BYTES, "credited_files": credited},
+        )
 
-    def lock_check_telemetry_meta(self, w1_raw: list[str], w2_raw: list[str]) -> tuple[str, int]:
-        """Return (canonical_target, capped_1hop_neighborhood_bytes) for a --lock-check query."""
+    def lock_check_telemetry_meta(
+        self, w1_raw: list[str], w2_raw: list[str]
+    ) -> tuple[str, int, dict[str, Any]]:
+        """Return `(canonical_target, slice_capped_bytes, meta_dict)` for a `--lock-check` query."""
         w1 = {_norm_rel(p, self.root) for p in w1_raw if p.strip()}
         w2 = {_norm_rel(p, self.root) for p in w2_raw if p.strip()}
         canonical = f"lock:{','.join(sorted(w1))}--{','.join(sorted(w2))}"
         w1_deps, _ = self._one_hop_neighbors(w1)
         w2_deps, _ = self._one_hop_neighbors(w2)
         neighborhood = w1 | w2 | w1_deps | w2_deps
-        return (canonical, self.capped_neighborhood_bytes(neighborhood))
+        total_bytes, credited = self.credited_neighborhood_slices(neighborhood)
+        return (
+            canonical,
+            total_bytes,
+            {"slice_cap_bytes": SLICE_CAP_BYTES, "credited_files": credited},
+        )
 
     def write_module_map(self) -> Path:
         out_path = self.root / ".agents" / "rules" / "module-map.md"
@@ -1148,7 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
         out = graph.render_impact(opts["impact"])
         print(out)
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        target_key, nb_bytes = graph.impact_telemetry_meta(opts["impact"])
+        target_key, nb_bytes, meta = graph.impact_telemetry_meta(opts["impact"])
         _log_metric(
             graph.root,
             tool="repo_graph",
@@ -1159,23 +1261,25 @@ def main(argv: list[str] | None = None) -> int:
             files_scanned=files_scanned,
             corpus_bytes=corpus_bytes,
             neighborhood_bytes=nb_bytes,
+            meta_json=meta,
         )
     if opts["lock_check"]:
         w1, w2 = opts["lock_check"]
         out = graph.render_lock_check(w1, w2)
         print(out)
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        target_key, nb_bytes = graph.lock_check_telemetry_meta(w1, w2)
+        target_key, nb_bytes, meta = graph.lock_check_telemetry_meta(w1, w2)
         _log_metric(
             graph.root,
             tool="repo_graph",
-            mode="lock_check",
+            mode="lock-check",
             target=target_key,
             emitted_bytes=len((out + "\n").encode("utf-8")),
             elapsed_ms=elapsed_ms,
             files_scanned=files_scanned,
             corpus_bytes=corpus_bytes,
             neighborhood_bytes=nb_bytes,
+            meta_json=meta,
         )
     if opts["write_map"]:
         out_path = graph.write_module_map()
@@ -1186,13 +1290,14 @@ def main(argv: list[str] | None = None) -> int:
         _log_metric(
             graph.root,
             tool="repo_graph",
-            mode="write_map",
+            mode="write-map",
             target=out_path.relative_to(graph.root).as_posix(),
             emitted_bytes=len((msg + "\n").encode("utf-8")),
             elapsed_ms=elapsed_ms,
             files_scanned=files_scanned,
             corpus_bytes=corpus_bytes,
             neighborhood_bytes=0,
+            meta_json={"slice_cap_bytes": SLICE_CAP_BYTES, "credited_files": []},
         )
     return 0
 

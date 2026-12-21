@@ -27,6 +27,34 @@ function fmtPct(v, digits = 1) {
   return `${Number(v).toFixed(digits)}%`;
 }
 
+function fmtRunwayRatio(pct) {
+  const num = Number(pct || 0);
+  if (Math.abs(num) > 100) {
+    return `${(num / 100).toFixed(1)}x window`;
+  }
+  return `${num.toFixed(2)}%`;
+}
+
+function fmtAvgTok(avg) {
+  if (avg === null || avg === undefined || Number.isNaN(Number(avg))) return 'N/A';
+  const n = Number(avg);
+  if (n >= 10 || Number.isInteger(n)) {
+    return `~${fmtInt(Math.round(n))}`;
+  }
+  return `~${n.toFixed(1)}`;
+}
+
+function fmtWindowKicker(winTokens) {
+  const n = Number(winTokens || 500000);
+  if (n >= 1000000) {
+    return `${(n / 1000000).toFixed(n % 1000000 === 0 ? 0 : 1)}M`;
+  }
+  if (n >= 1000) {
+    return `${Math.round(n / 1000)}k`;
+  }
+  return fmtInt(n);
+}
+
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -103,26 +131,91 @@ function renderMetrics(payload) {
   const emptyEl = el('emptyState');
   emptyEl.className = metrics.total_events === 0 ? 'empty-state visible' : 'empty-state';
 
-  // Dual 500k Window Runway gauge + bars
+  // Dual 500k Window Runway gauge: Hard Measured is primary outer ring & center headline;
+  // Estimated Effective is secondary inner ring. Visual fills cap cleanly at 100%.
   const hardTok = Number(w.hard_measured_tokens || 0);
   const hardPct = Number(w.hard_measured_pct || 0);
   const effTok = Number(w.estimated_effective_tokens || 0);
   const effPct = Number(w.estimated_effective_pct || 0);
 
-  setArc(el('arcEffective'), OUTER_ARC, effPct, effTok < 0, 'var(--accent-success)');
-  setArc(el('arcHard'), INNER_ARC, hardPct, hardTok < 0, 'var(--accent-info)');
+  setArc(el('arcHard'), OUTER_ARC, hardPct, hardTok < 0, 'var(--accent-info)');
+  setArc(el('arcEffective'), INNER_ARC, effPct, effTok < 0, 'var(--accent-success)');
 
-  el('gaugeMainPct').textContent = `${effPct.toFixed(2)}%`;
-  el('gaugeSubLabel').textContent = effTok < 0 ? 'Net Negative Runway' : 'Effective Runway';
-  el('gaugeCaption').textContent = `${fmtInt(w.window_tokens)}-token reference window`;
+  const gaugeMainText = fmtRunwayRatio(hardPct);
+  const gaugeMainEl = el('gaugeMainPct');
+  gaugeMainEl.textContent = gaugeMainText;
+  gaugeMainEl.setAttribute(
+    'font-size',
+    gaugeMainText.length > 9 ? '13.5' : gaugeMainText.length > 7 ? '16' : '19'
+  );
+  el('gaugeSubLabel').textContent = hardTok < 0 ? 'Net Negative Hard' : 'Hard Measured';
+  el('gaugeCaption').textContent = `Outer: Hard · Inner: Est. Effective (${fmtInt(w.window_tokens)})`;
 
-  el('hardVal').textContent = `${fmtInt(hardTok)} tok (${hardPct.toFixed(2)}%)`;
-  el('effVal').textContent = `${fmtInt(effTok)} tok (${effPct.toFixed(2)}%)`;
+  const kickerEl = el('windowKicker');
+  if (kickerEl) {
+    kickerEl.textContent = `${fmtWindowKicker(w.window_tokens)} Window Runway Preserved`;
+  }
+
+  el('hardVal').textContent = `${fmtInt(hardTok)} tok (${fmtRunwayRatio(hardPct)})`;
+  el('effVal').textContent = `${fmtInt(effTok)} tok (${fmtRunwayRatio(effPct)})`;
 
   const hardBar = el('hardBar');
   hardBar.style.width = `${clamp(Math.abs(hardPct), 0, 100).toFixed(2)}%`;
   hardBar.className = `bar-fill ${hardTok < 0 ? 'danger' : 'info'}`;
   el('hardDot').className = `dot ${hardTok < 0 ? 'danger' : 'info'}`;
+
+  const effEl = el('hardEfficiency');
+  if (effEl) {
+    const avgStr = fmtAvgTok(s.avg_emitted_tokens_per_run);
+    effEl.textContent = `${avgStr} tok/run emitted · ${fmtPct(s.compression_pct, 1)} CLI noise blocked`;
+  }
+
+  const kindBox = el('kindBreakdown');
+  if (kindBox) {
+    const groups = s.kind_groups || {};
+    const testGrp = groups.test || { runs: 0, net_saved_tokens: 0, compression_pct: null };
+    const otherGrp = groups.check_build_diff || { runs: 0, net_saved_tokens: 0, compression_pct: null };
+    const byKind = s.by_kind || {};
+
+    const buildKindPill = (cls, label, grp, tooltip) => {
+      const span = document.createElement('span');
+      const runs = Number(grp.runs || 0);
+      const saved = Number(grp.net_saved_tokens || 0);
+      const isEmpty = runs === 0 && saved === 0;
+      span.className = `kind-pill ${cls}${isEmpty ? ' muted' : ''}`;
+      if (tooltip) span.title = tooltip;
+
+      const tag = document.createElement('span');
+      tag.className = 'kind-tag';
+      tag.textContent = label;
+      span.appendChild(tag);
+
+      const runWord = runs === 1 ? 'run' : 'runs';
+      const compSuffix =
+        grp.compression_pct !== null && grp.compression_pct !== undefined
+          ? ` (${fmtPct(grp.compression_pct, 1)})`
+          : '';
+      span.appendChild(
+        document.createTextNode(` · ${fmtInt(runs)} ${runWord} · ${fmtInt(saved)} tok${compSuffix}`)
+      );
+      return span;
+    };
+
+    const otherKindsSummary = Object.entries(byKind)
+      .filter(([k]) => k !== '' && k !== 'test')
+      .map(([k, v]) => `${k}: ${fmtInt(v.runs)} (${fmtInt(v.net_saved_tokens)} tok)`)
+      .join(' · ');
+
+    kindBox.replaceChildren(
+      buildKindPill('test', 'test', testGrp, 'Unit / pytest verification runs'),
+      buildKindPill(
+        'other',
+        'check/build/diff',
+        otherGrp,
+        otherKindsSummary || 'Typecheck, lint, build, diff, and custom command runs'
+      )
+    );
+  }
 
   const effBar = el('effBar');
   effBar.style.width = `${clamp(Math.abs(effPct), 0, 100).toFixed(2)}%`;
@@ -155,7 +248,8 @@ function renderMetrics(payload) {
   el('astBadge').textContent = `${fmtInt(a.calls)} calls`;
   el('astCorpus').textContent = `${fmtInt(a.corpus_tokens)} tok`;
   el('astHood').textContent = `${fmtInt(a.deduped_neighborhood_tokens)} tok`;
-  el('astDigest').textContent = `${fmtInt(a.digest_emitted_tokens)} tok · ${fmtInt(a.dedup_skipped)} dedup`;
+  const dedupCount = a.files_deduped !== undefined ? a.files_deduped : a.dedup_skipped;
+  el('astDigest').textContent = `${fmtInt(a.digest_emitted_tokens)} tok · ${fmtInt(dedupCount)} dedup`;
 
   // Card 3: Deep Recall Rate
   const dr = r.deep_recall_rate_pct;

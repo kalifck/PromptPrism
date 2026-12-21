@@ -1,9 +1,11 @@
-"""Self-tests for scripts/bb_test.py (1-line PASS, <=3-line NO PASS, --show truncation)."""
+"""Self-tests for scripts/bb_test.py (multi-kind wrapper, numeric recall, Strike-2, smart diff)."""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -11,13 +13,35 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BB_TEST = REPO_ROOT / "scripts" / "bb_test.py"
 
 
-def _run_bb(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_bb(
+    root: Path,
+    *args: str,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("PRISM_METRICS", None)
+    env.pop("PRISM_BB_ACTIVE", None)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, str(BB_TEST), "--root", str(root), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=env,
     )
+
+
+def _query_events(root: Path) -> list[tuple]:
+    db_path = root / ".blackbox" / "prism_metrics.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            "SELECT tool, target, raw_bytes, emitted_bytes, exit_code, first_fail_id, kind "
+            "FROM events ORDER BY id ASC"
+        ).fetchall()
+    finally:
+        conn.close()
 
 
 def test_pass_outputs_strictly_one_line(tmp_path: Path) -> None:
@@ -35,10 +59,42 @@ def test_pass_outputs_strictly_one_line(tmp_path: Path) -> None:
     assert "2 passed" in lines[0]
     assert lines[0].endswith("s]")
 
-    assert (tmp_path / ".blackbox" / "latest_raw.log").is_file()
+    raw_log = (tmp_path / ".blackbox" / "latest_raw.log").read_text(encoding="utf-8")
+    cmd_line = raw_log.splitlines()[0]
+    assert cmd_line.startswith("# cmd: ")
+    assert " -q" not in cmd_line
+    assert "--tb=short" in cmd_line
+
     fail_json = json.loads((tmp_path / ".blackbox" / "latest_fail.json").read_text(encoding="utf-8"))
     assert fail_json["exit_code"] == 0
     assert fail_json["failed_count"] == 0
+    assert fail_json["kind"] == "test"
+    assert fail_json["first_fail_id"] == ""
+    assert fail_json["recalled_since_fail"] is False
+    assert isinstance(fail_json["ts"], (int, float))
+
+
+def test_no_quiet_flag_custom_tb_and_prism_bb_active_env(tmp_path: Path) -> None:
+    (tmp_path / "test_env.py").write_text(
+        "import os\n\n"
+        "def test_active_env():\n"
+        "    assert os.environ.get('PRISM_BB_ACTIVE') == '1'\n",
+        encoding="utf-8",
+    )
+
+    # Custom --tb=line must suppress default --tb=short injection and never inject -q
+    proc = _run_bb(tmp_path, "--tb=line", "test_env.py")
+    assert proc.returncode == 0, proc.stderr
+    cmd_line = (tmp_path / ".blackbox" / "latest_raw.log").read_text(encoding="utf-8").splitlines()[0]
+    assert " -q" not in cmd_line
+    assert "--tb=line" in cmd_line
+    assert "--tb=short" not in cmd_line
+
+    # Child --cmd subprocess also receives PRISM_BB_ACTIVE=1 (and handles ; inside quotes cleanly)
+    cmd_check = f'"{sys.executable}" -c "import os, sys; sys.exit(0 if os.environ.get(\'PRISM_BB_ACTIVE\') == \'1\' else 1)"'
+    p_cmd = _run_bb(tmp_path, "--cmd", cmd_check)
+    assert p_cmd.returncode == 0, p_cmd.stderr
+    assert p_cmd.stdout.strip().startswith("PASS [cmd |")
 
 
 def test_fail_outputs_at_most_three_lines_and_show_truncates(tmp_path: Path) -> None:
@@ -64,20 +120,127 @@ def test_fail_outputs_at_most_three_lines_and_show_truncates(tmp_path: Path) -> 
     assert lines[1].startswith("First fail: ")
     assert "test_unit_contract" in lines[1]
     assert "(@ " in lines[1]
-    assert lines[2].startswith('Slice: python scripts/bb_test.py --show "')
+    assert lines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
 
-    # Verify --show returns only the matching slice strictly capped at --max-lines
-    show_proc = _run_bb(tmp_path, "--show", "test_unit_contract", "--max-lines", "8")
-    assert show_proc.returncode == 0, show_proc.stderr
-    show_lines = show_proc.stdout.strip().splitlines()
+    fail_json = json.loads((tmp_path / ".blackbox" / "latest_fail.json").read_text(encoding="utf-8"))
+    assert [f["index"] for f in fail_json["failures"]] == [1, 2]
+    assert fail_json["recalled_since_fail"] is False
+
+    # Verify --show 1 returns the first failure strictly capped at --max-lines
+    show_idx = _run_bb(tmp_path, "--show", "1", "--max-lines", "8")
+    assert show_idx.returncode == 0, show_idx.stderr
+    show_lines = show_idx.stdout.strip().splitlines()
     assert len(show_lines) <= 8
     assert "test_unit_contract" in show_lines[0]
     assert "truncated:" in show_lines[-1]
 
-    # Verify --show works for the second failure too
+    # Verify recalled_since_fail was flipped to True
+    after_show = json.loads((tmp_path / ".blackbox" / "latest_fail.json").read_text(encoding="utf-8"))
+    assert after_show["recalled_since_fail"] is True
+
+    # Verify substring --show works for the second failure too
     show_two = _run_bb(tmp_path, "--show", "test_second_fail", "--max-lines", "20")
     assert show_two.returncode == 0, show_two.stderr
     assert "bad stride" in show_two.stdout
+
+
+def test_numeric_and_substring_recall_with_parametrized_node_ids(tmp_path: Path) -> None:
+    (tmp_path / "test_param.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('pair', ['a-b', 'c-d'])\n"
+        "def test_matrix(pair):\n"
+        "    assert pair == 'ok', f'unexpected {pair}'\n",
+        encoding="utf-8",
+    )
+
+    proc = _run_bb(tmp_path, "test_param.py")
+    assert proc.returncode != 0
+    assert "Slice: python scripts/bb_test.py --show 1 --max-lines 40" in proc.stdout
+
+    # Numeric recall (--show 1 and --show 2) avoids PowerShell bracket-quoting issues
+    p1 = _run_bb(tmp_path, "--show", "1", "--max-lines", "20")
+    assert p1.returncode == 0, p1.stderr
+    assert "test_matrix[a-b]" in p1.stdout
+    assert "unexpected a-b" in p1.stdout
+
+    p2 = _run_bb(tmp_path, "--show", "2", "--max-lines", "20")
+    assert p2.returncode == 0, p2.stderr
+    assert "test_matrix[c-d]" in p2.stdout
+
+    # Exact substring recall including `[a-b]` also resolves cleanly
+    p_sub = _run_bb(tmp_path, "--show", "test_matrix[a-b]", "--max-lines", "20")
+    assert p_sub.returncode == 0, p_sub.stderr
+    assert "test_matrix[a-b]" in p_sub.stdout
+
+    # DB logs canonical test_id target and kind='test' for numeric & substring recalls alike
+    rows = _query_events(tmp_path)
+    recalls = [r for r in rows if r[0] == "bb_recall"]
+    assert len(recalls) == 3
+    assert recalls[0][1] == "test_param.py::test_matrix[a-b]"
+    assert recalls[1][1] == "test_param.py::test_matrix[c-d]"
+    assert recalls[2][1] == "test_param.py::test_matrix[a-b]"
+    assert all(r[6] == "test" for r in recalls)
+
+
+def test_strike2_auto_slice_triggers_and_accounts_honest_bytes_and_suppresses_after_show(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "test_flaky.py").write_text(
+        "def _deep(n: int):\n"
+        "    if n == 0:\n"
+        "        assert 10 == 20, 'strike_two_marker'\n"
+        "    _deep(n - 1)\n\n"
+        "def test_repeat_fail():\n"
+        "    _deep(12)\n",
+        encoding="utf-8",
+    )
+
+    # Strike 1: strictly 3 lines, no auto-slice
+    p1 = _run_bb(tmp_path, "test_flaky.py")
+    assert p1.returncode != 0
+    p1_lines = p1.stdout.strip().splitlines()
+    assert len(p1_lines) == 3
+    assert "Auto-slice (strike 2):" not in p1.stdout
+
+    # Strike 2 (without calling --show in between): appends Auto-slice (strike 2): + <= 10 tail lines (<= 12 total appended)
+    p2 = _run_bb(tmp_path, "test_flaky.py")
+    assert p2.returncode != 0
+    p2_lines = p2.stdout.strip().splitlines()
+    assert len(p2_lines) > 3
+    assert p2_lines[3] == "Auto-slice (strike 2):"
+    appended = p2_lines[3:]
+    assert len(appended) <= 12
+    assert "strike_two_marker" in "\n".join(appended)
+
+    # Verify honest emitted_bytes accounting in SQLite equals exact stdout UTF-8 length
+    rows = _query_events(tmp_path)
+    bb_rows = [r for r in rows if r[0] == "bb_test"]
+    assert len(bb_rows) == 2
+    assert bb_rows[0][3] == len(p1.stdout.encode("utf-8"))
+    assert bb_rows[1][3] == len(p2.stdout.encode("utf-8"))
+    assert bb_rows[1][3] > bb_rows[0][3]
+
+    # Now call --show 1; the subsequent identical fail MUST suppress Strike-2 auto-slice
+    p_show = _run_bb(tmp_path, "--show", "1", "--max-lines", "10")
+    assert p_show.returncode == 0, p_show.stderr
+
+    p3 = _run_bb(tmp_path, "test_flaky.py")
+    assert p3.returncode != 0
+    p3_lines = p3.stdout.strip().splitlines()
+    assert len(p3_lines) == 3
+    assert "Auto-slice (strike 2):" not in p3.stdout
+
+    # Backdate latest_fail.json past the 30-min (1800s) Strike-2 window -> must NOT trigger Strike-2
+    fail_path = tmp_path / ".blackbox" / "latest_fail.json"
+    stale_data = json.loads(fail_path.read_text(encoding="utf-8"))
+    stale_data["ts"] = float(stale_data["ts"]) - 2000.0
+    stale_data["recalled_since_fail"] = False
+    fail_path.write_text(json.dumps(stale_data, indent=2), encoding="utf-8")
+
+    p4 = _run_bb(tmp_path, "test_flaky.py")
+    assert p4.returncode != 0
+    assert len(p4.stdout.strip().splitlines()) == 3
+    assert "Auto-slice (strike 2):" not in p4.stdout
 
 
 def test_custom_cmd_pass_and_fail(tmp_path: Path) -> None:
@@ -85,12 +248,253 @@ def test_custom_cmd_pass_and_fail(tmp_path: Path) -> None:
     p_ok = _run_bb(tmp_path, "--cmd", cmd_ok)
     assert p_ok.returncode == 0, p_ok.stderr
     assert len(p_ok.stdout.strip().splitlines()) == 1
-    assert p_ok.stdout.startswith("PASS [")
+    assert p_ok.stdout.startswith("PASS [cmd |")
 
     cmd_bad = f'"{sys.executable}" -c "raise RuntimeError(\'boom\')"'
     p_bad = _run_bb(tmp_path, "--cmd", cmd_bad)
     assert p_bad.returncode != 0
     lines = p_bad.stdout.strip().splitlines()
     assert len(lines) <= 3
-    assert lines[0].startswith("NO PASS [")
+    assert lines[0].startswith("NO PASS [cmd |")
     assert "boom" in lines[1]
+    assert lines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+
+    # --cmd without --kind defaults to kind='cmd' in SQLite
+    rows = _query_events(tmp_path)
+    assert len(rows) == 2
+    assert rows[0][6] == "cmd"
+    assert rows[1][6] == "cmd"
+
+
+def test_lint_typecheck_diagnostics_ansi_windows_paths_and_profiles(tmp_path: Path) -> None:
+    # Helper script emitting ANSI-colored ruff/mypy/tsc-style diagnostics (including Windows drive letter & file(line,col))
+    (tmp_path / "fake_lint.py").write_text(
+        "import sys\n"
+        "if '--ok' in sys.argv:\n"
+        "    print('All checks passed!')\n"
+        "    sys.exit(0)\n"
+        "print('\\x1b[1;31mscripts/alpha.py:12:5:\\x1b[0m F401 `os` imported but unused')\n"
+        "print('   |')\n"
+        "print('12 | import os')\n"
+        "print('   |        ^^ F401')\n"
+        "print('C:\\\\work\\\\repo\\\\src\\\\beta.ts(44,9): error TS2322: Type string is not number')\n"
+        "print('Found 2 errors.')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "fake_tc.py").write_text(
+        "import sys\n"
+        "if '--ok' in sys.argv:\n"
+        "    print('Success: no issues found in 3 source files')\n"
+        "    sys.exit(0)\n"
+        "print('\\x1b[1mscripts/mod.py:27:\\x1b[0m \\x1b[31merror:\\x1b[0m Incompatible return type [return-value]')\n"
+        "print('scripts/mod.py:27: note: Expected int, got str')\n"
+        "print('C:\\\\work\\\\repo\\\\scripts\\\\other.py:8:3: error: Undefined name foo')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "fake_test.py").write_text(
+        "print('1 passed in 0.01s')\n",
+        encoding="utf-8",
+    )
+
+    agents_dir = tmp_path / ".agents"
+    agents_dir.mkdir(parents=True)
+    cfg = {
+        "cmd": f'"{sys.executable}" fake_test.py',
+        "profiles": {
+            "lint": f'"{sys.executable}" fake_lint.py',
+            "tc": {"cmd": f'"{sys.executable}" fake_tc.py', "kind": "typecheck"},
+        },
+    }
+    (agents_dir / "bb_test.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    # 1. Legacy top-level {"cmd": "..."} defaults to kind="test" and preserves PASS format
+    p_top = _run_bb(tmp_path)
+    assert p_top.returncode == 0, p_top.stderr
+    assert p_top.stdout.strip().startswith("PASS [")
+    assert "PASS [cmd" not in p_top.stdout
+
+    # 2. String profile "lint" infers kind="lint", strips ANSI, parses file:line:col & C:\...\file(line,col)
+    p_lint_fail = _run_bb(tmp_path, "--profile", "lint")
+    assert p_lint_fail.returncode == 1
+    llines = p_lint_fail.stdout.strip().splitlines()
+    assert len(llines) == 3
+    assert llines[0].startswith("NO PASS [lint | 2 failed |")
+    assert "scripts/alpha.py:12:5" in llines[1]
+    assert "\x1b[" not in p_lint_fail.stdout
+    assert llines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+
+    # Recall #2 (Windows drive letter + file(line,col)) via --show 2
+    p_lint_s2 = _run_bb(tmp_path, "--show", "2", "--max-lines", "20")
+    assert p_lint_s2.returncode == 0, p_lint_s2.stderr
+    assert "C:/work/repo/src/beta.ts:44:9" in p_lint_s2.stdout
+    assert "TS2322" in p_lint_s2.stdout
+
+    # Passing lint profile -> 1-line PASS [lint | ... | ...s]
+    p_lint_ok = _run_bb(tmp_path, "--profile", "lint", "--ok")
+    assert p_lint_ok.returncode == 0, p_lint_ok.stderr
+    assert len(p_lint_ok.stdout.strip().splitlines()) == 1
+    assert p_lint_ok.stdout.strip().startswith("PASS [lint | All checks passed! |")
+
+    # 3. Dict profile "tc" uses kind="typecheck", attaches mypy note: to diag #1 (2 errors, not 3!)
+    p_tc_fail = _run_bb(tmp_path, "--profile", "tc")
+    assert p_tc_fail.returncode == 1
+    tlines = p_tc_fail.stdout.strip().splitlines()
+    assert len(tlines) == 3
+    assert tlines[0].startswith("NO PASS [typecheck | 2 failed |")
+    assert "scripts/mod.py:27" in tlines[1]
+
+    p_tc_s1 = _run_bb(tmp_path, "--show", "1", "--max-lines", "20")
+    assert p_tc_s1.returncode == 0, p_tc_s1.stderr
+    assert "note: Expected int, got str" in p_tc_s1.stdout
+
+    p_tc_ok = _run_bb(tmp_path, "--profile", "tc", "--ok")
+    assert p_tc_ok.returncode == 0, p_tc_ok.stderr
+    assert p_tc_ok.stdout.strip().startswith("PASS [typecheck | Success: no issues found")
+
+    # Verify DB kind attribution for every run and recall
+    rows = _query_events(tmp_path)
+    kinds_by_tool = [(r[0], r[6]) for r in rows]
+    assert kinds_by_tool == [
+        ("bb_test", "test"),
+        ("bb_test", "lint"),
+        ("bb_recall", "lint"),
+        ("bb_test", "lint"),
+        ("bb_test", "typecheck"),
+        ("bb_recall", "typecheck"),
+        ("bb_test", "typecheck"),
+    ]
+
+
+def test_kind_diff_collapses_heavy_artifacts_preserves_normal_diff_and_recalls(
+    tmp_path: Path,
+) -> None:
+    def _git(*args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
+
+    _git("init")
+    _git("config", "user.email", "prism-test@example.com")
+    _git("config", "user.name", "Prism Test")
+    _git("config", "core.autocrlf", "false")
+
+    # Initial committed files
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3, "deps": {}}\n', encoding="utf-8")
+    ui_dir = tmp_path / "plugins" / "prism-telemetry-ui" / "ui"
+    ui_dir.mkdir(parents=True)
+    (ui_dir / "dashboard.html").write_text("<!DOCTYPE html><html><body>v1</body></html>\n", encoding="utf-8")
+    (tmp_path / "data.json").write_text('{"blob": "short"}\n', encoding="utf-8")
+    (tmp_path / "big_src.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "ui.snap").write_text("snap v1\n", encoding="utf-8")
+    (tmp_path / "app.min.js").write_text("var a=1;\n", encoding="utf-8")
+
+    _git("add", ".")
+    _git("commit", "-m", "init")
+
+    # 1. Clean diff -> 1-line PASS [diff | 0 files changed | ...s]
+    p_clean = _run_bb(tmp_path, "--kind", "diff")
+    assert p_clean.returncode == 0, p_clean.stderr
+    assert len(p_clean.stdout.strip().splitlines()) == 1
+    assert p_clean.stdout.strip().startswith("PASS [diff | 0 files changed |")
+
+    # 2. Mutate normal source + lockfile + bundled HTML + snapshot + minified + >2000-char line + over-cap file
+    (tmp_path / "src" / "app.py").write_text(
+        "def greet():\n    return 'hello — prism'\n", encoding="utf-8"
+    )
+    (tmp_path / "package-lock.json").write_text(
+        '{"lockfileVersion": 3, "deps": {"a": "1.0.0", "b": "2.0.0"}}\n', encoding="utf-8"
+    )
+    (ui_dir / "dashboard.html").write_text(
+        "<!DOCTYPE html><html><body>v2-bundled</body></html>\n", encoding="utf-8"
+    )
+    (tmp_path / "data.json").write_text(
+        '{"blob": "' + ("z" * 2_200) + '"}\n', encoding="utf-8"
+    )
+    (tmp_path / "big_src.py").write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8"
+    )
+    (tmp_path / "ui.snap").write_text("snap v2\n", encoding="utf-8")
+    (tmp_path / "app.min.js").write_text("var a=2;\n", encoding="utf-8")
+
+    # Configure diff.max_file_bytes in .agents/bb_test.json so big_src.py exceeds cap
+    agents_dir = tmp_path / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / "bb_test.json").write_text(
+        json.dumps({"diff": {"max_file_bytes": 1000}}), encoding="utf-8"
+    )
+
+    p_diff = _run_bb(tmp_path, "--kind", "diff")
+    assert p_diff.returncode == 0, p_diff.stderr
+    out = p_diff.stdout
+
+    # Normal source file diff is emitted verbatim (including UTF-8 em-dash)
+    assert "diff --git a/src/app.py b/src/app.py" in out
+    assert "+    return 'hello — prism'" in out
+
+    # Heavy/lockfile/bundled/snapshot/minified/>2000-char/over-cap files are collapsed into 1-line indexed summaries
+    for expected_collapsed in (
+        "app.min.js",
+        "big_src.py",
+        "data.json",
+        "package-lock.json",
+        "plugins/prism-telemetry-ui/ui/dashboard.html",
+        "ui.snap",
+    ):
+        assert f"] {expected_collapsed} (" in out
+        assert "-> Slice: python scripts/bb_test.py --show " in out
+    assert "v2-bundled" not in out
+    assert ("z" * 500) not in out
+
+    # Full raw diff is archived in .blackbox/latest_raw.log
+    raw_log = (tmp_path / ".blackbox" / "latest_raw.log").read_text(encoding="utf-8")
+    assert "v2-bundled" in raw_log
+    assert ("z" * 500) in raw_log
+
+    # Recall collapsed artifact via numeric --show 1 and substring --show package-lock.json
+    fail_json = json.loads((tmp_path / ".blackbox" / "latest_fail.json").read_text(encoding="utf-8"))
+    assert fail_json["kind"] == "diff"
+    assert len(fail_json["failures"]) == 6
+    assert [f["index"] for f in fail_json["failures"]] == [1, 2, 3, 4, 5, 6]
+
+    p_show1 = _run_bb(tmp_path, "--show", "1", "--max-lines", "15")
+    assert p_show1.returncode == 0, p_show1.stderr
+    assert len(p_show1.stdout.strip().splitlines()) <= 15
+    assert "SLICE: " in p_show1.stdout
+
+    p_show_lock = _run_bb(tmp_path, "--show", "package-lock.json", "--max-lines", "20")
+    assert p_show_lock.returncode == 0, p_show_lock.stderr
+    assert "SLICE: package-lock.json" in p_show_lock.stdout
+    assert '"b": "2.0.0"' in p_show_lock.stdout
+
+    # CLI --diff-cap overrides config max_file_bytes (small cap collapses src/app.py too)
+    p_tight = _run_bb(tmp_path, "--kind", "diff", "--diff-cap", "50")
+    assert p_tight.returncode == 0, p_tight.stderr
+    assert "] src/app.py (" in p_tight.stdout
+
+    # Telemetry logs kind="diff" for both bb_test and bb_recall, with physical raw > emitted
+    rows = _query_events(tmp_path)
+    diff_test_rows = [r for r in rows if r[0] == "bb_test" and r[6] == "diff"]
+    diff_recall_rows = [r for r in rows if r[0] == "bb_recall" and r[6] == "diff"]
+    assert len(diff_test_rows) == 3  # clean diff + collapsed diff + tight-cap diff
+    assert diff_test_rows[1][2] > diff_test_rows[1][3] > 0
+    assert len(diff_recall_rows) == 2
+    assert diff_recall_rows[1][1] == "package-lock.json"
+
+
+def test_invalid_kind_and_unknown_profile_return_exit_2(tmp_path: Path) -> None:
+    p_bad_kind = _run_bb(tmp_path, "--kind", "unknown_kind")
+    assert p_bad_kind.returncode == 2
+    assert "Invalid --kind" in p_bad_kind.stderr
+
+    p_bad_prof = _run_bb(tmp_path, "--profile", "does_not_exist")
+    assert p_bad_prof.returncode == 2
+    assert "Unknown profile" in p_bad_prof.stderr
