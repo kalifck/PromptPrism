@@ -4,9 +4,11 @@ description: "PromptPrism v2 global context hygiene micro-rule."
 ---
 
 # Context Hygiene (PromptPrism v2)
-- Wrap raw `pytest`/`mypy`/`ruff`/`tsc`/`npm test` via `python scripts/bb_test.py [--kind ...]` when present (1-line `PASS`; recall failures via `--show 1`).
-- Query `python scripts/repo_graph.py --impact` and `--lock-check` before broad grepping on multi-file edits.
-- Delegate 5+ file scouting or `.blackbox/` log triage to `@scout-medic`.
-- Pin **1 warm `@prompt-prism`** per session via `send_message` on 3+ file, cross-layer, or visual tasks (bypass 1–2 file tweaks); re-spawn ONLY on restart, model change, user cancel, or `>50%` context bloat.
-- Reuse idle workers via `send_message` for warm same-file follow-ups; spawn fresh for parallel worktrees, unrelated new modules, or clean-slate pivots.
-- Run `/baton` before `/compact` and obey `@HITL_OVERRIDE` in `.blackbox/BATON.md`.
+- Wrap `pytest`/`mypy`/`ruff`/`tsc`/`npm test` via `python scripts/bb_test.py [--kind ...]` (1-line `PASS`; `--show 1` on fail).
+- Large `.gcode`/`.stl`/`.step`: `python scripts/bb_3d.py --summary <file>` before reading.
+- Run `python scripts/repo_graph.py --impact` / `--lock-check` before broad grepping on multi-file edits.
+- Delegate 5+ file scouting or `.blackbox/` triage to `@scout-medic`.
+- Pin **1 warm `@prompt-prism`** (`send_message`) on 3+ file, cross-layer, or visual tasks (bypass 1–2 file tweaks); re-spawn ONLY on restart, model change, cancel, or `>50%` bloat.
+- Reuse idle workers on same-file follow-ups; spawn fresh for worktrees, new modules, or pivots.
+- After green `bb_test.py`, hand live UI checks to the human (3-bullet smoke list); skip browser QA unless asked.
+- Run `/baton` before `/compact`; obey `@HITL_OVERRIDE` in `.blackbox/BATON.md`.

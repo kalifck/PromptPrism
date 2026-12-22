@@ -247,3 +247,174 @@ def test_fallback_os_walk_excludes_venvs_vendor_and_oversized_blobs(tmp_path: Pa
     assert proc.returncode == 0, proc.stderr
     cache = json.loads((tmp_path / ".blackbox" / "graph_cache.json").read_text(encoding="utf-8"))
     assert list(cache["files"].keys()) == ["app.py"]
+
+
+# --- Executable couplings, gated ADRs, outline -------------------------------------------
+
+
+def _write_couplings(root: Path, asserts: list[dict] | None) -> None:
+    edge = {"source": "engine/mesh.py", "target": "viewer/gl.js", "kind": "buffer_layout"}
+    if asserts is not None:
+        edge["asserts"] = asserts
+    _write(root / ".agents" / "couplings.json", json.dumps({"version": 1, "couplings": [edge]}))
+
+
+def _stride_repo(tmp_path: Path, js_value: int = 8) -> Path:
+    _write(tmp_path / "engine" / "mesh.py", "import struct\n\nSTRIDE_FLOATS = 8\n")
+    _write(tmp_path / "viewer" / "gl.js", f"// gl\nexport const X = 1;\nconst STRIDE_FLOATS = {js_value};\n")
+    _write_couplings(
+        tmp_path,
+        [
+            {
+                "name": "STRIDE_FLOATS",
+                "mode": "equal",
+                "sources": [
+                    {"file": "engine/mesh.py", "pattern": r"STRIDE_FLOATS\s*=\s*(\d+)"},
+                    {"file": "viewer/gl.js", "pattern": r"STRIDE_FLOATS\s*=\s*(\d+)"},
+                ],
+            }
+        ],
+    )
+    return tmp_path
+
+
+def test_verify_couplings_equal_pass_and_latency(tmp_path: Path) -> None:
+    import time
+
+    repo = _stride_repo(tmp_path)
+    t0 = time.perf_counter()
+    proc = _run_graph(repo, "--verify-couplings")
+    wall_ms = (time.perf_counter() - t0) * 1000
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = proc.stdout.strip().splitlines()
+    assert len(lines) == 1 and lines[0].startswith("PASS [couplings | 1 asserts | ")
+    internal_ms = int(lines[0].rsplit("| ", 1)[1].rstrip("ms]"))
+    print(f"verify-couplings internal={internal_ms}ms wall(incl. interpreter)={wall_ms:.0f}ms")
+    assert internal_ms < 50
+    assert wall_ms < 5000
+    assert not (repo / ".blackbox" / "graph_cache.json").exists()  # no AST graph build
+
+
+def test_verify_couplings_equal_mismatch_reports_line(tmp_path: Path) -> None:
+    repo = _stride_repo(tmp_path, js_value=7)
+    proc = _run_graph(repo, "--verify-couplings")
+    assert proc.returncode == 1
+    lines = proc.stdout.strip().splitlines()
+    assert lines[0] == "viewer/gl.js:3: [COUPLING] STRIDE_FLOATS: engine/mesh.py=8 != viewer/gl.js=7"
+    assert lines[-1] == "1 errors (1 asserts checked)"
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import bb_test  # type: ignore[import-not-found]
+
+    m = bb_test.RE_DIAG_COLON.match(lines[0])
+    assert m and m.group("file") == "viewer/gl.js" and m.group("line") == "3"
+
+
+def test_verify_couplings_same_set_pass_fail_and_missing(tmp_path: Path) -> None:
+    _write(tmp_path / "api" / "schema.py", 'PAYLOAD = {\n    "id": 1,\n    "status": 2,\n}\n')
+    _write(tmp_path / "ui" / "types.ts", "interface P {\n  status: number;\n  id?: number;\n}\n")
+    same_set = {
+        "name": "wire keys",
+        "mode": "same_set",
+        "sources": [
+            {"file": "api/schema.py", "pattern": r'"(\w+)":'},
+            {"file": "ui/types.ts", "pattern": r"^\s+(\w+)\??:"},
+        ],
+    }
+    _write_couplings(tmp_path, [same_set])
+    ok = _run_graph(tmp_path, "--verify-couplings")
+    assert ok.returncode == 0 and "PASS [couplings | 1 asserts" in ok.stdout
+
+    _write(tmp_path / "ui" / "types.ts", "interface P {\n  status: number;\n  id?: number;\n  extra: string;\n}\n")
+    bad = _run_graph(tmp_path, "--verify-couplings")
+    assert bad.returncode == 1
+    assert bad.stdout.splitlines()[0] == (
+        "ui/types.ts:4: [COUPLING] wire keys: api/schema.py=+{} != ui/types.ts=+{extra}"
+    )
+
+    missing = dict(same_set, sources=[*same_set["sources"], {"file": "gone.ts", "pattern": "x"}])
+    _write_couplings(tmp_path, [missing])
+    proc = _run_graph(tmp_path, "--verify-couplings")
+    assert proc.returncode == 1
+    assert "gone.ts:0: [COUPLING] wire keys: missing file" in proc.stdout
+
+
+def test_verify_couplings_passive_only_and_legacy_impact_unchanged(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    proc = _run_graph(repo, "--verify-couplings")
+    assert proc.returncode == 0
+    assert proc.stdout.strip().startswith("PASS [couplings | 0 asserts (passive only) | ")
+    impact = _run_graph(repo, "--impact", "core/schema.py")
+    assert (
+        "  - core/schema.py <-> web/types.ts [wire_contract] | JSON keys: id, amount_cents"
+        in impact.stdout
+    )
+    assert "ADR:" not in impact.stdout  # no docs/adr -> zero output
+
+
+def _adr(root: Path, name: str, status: str, touches: str, title: str, extra: int = 0) -> None:
+    body = f"---\nstatus: {status}\n{touches}\ntitle: {title}\n---\nWhy: x\n" + "pad\n" * extra
+    _write(root / "docs" / "adr" / name, body)
+
+
+def test_impact_gated_adrs(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    _adr(repo, "0001-a.md", "active", "touches: [core/**/*.py]", "Schema is wire contract")
+    _adr(repo, "0002-b.md", "superseded", "touches: [core/*]", "Old rule")
+    _adr(repo, "0003-c.md", "active", "touches: [plugins/*]", "Plugin rule")
+    _adr(repo, "0004-d.md", "active", "touches:\n  - core/schema.py", "Block list rule")
+    _adr(repo, "0005-e.md", "active", "touches: [core/*]", "Third active (capped)")
+    _adr(repo, "0000-long.md", "active", "touches: [core/*]", "Too long", extra=20)
+    out = _run_graph(repo, "--impact", "core/schema.py").stdout
+    adr_lines = [ln for ln in out.splitlines() if ln.startswith("ADR:")]
+    assert adr_lines == [
+        "ADR: docs/adr/0001-a.md \u2014 Schema is wire contract (active)",
+        "ADR: docs/adr/0004-d.md \u2014 Block list rule (active)",
+    ]
+    assert len(out.strip().splitlines()) <= 34
+    assert "ADR:" not in _run_graph(repo, "--impact", "services/standalone.py").stdout
+
+
+def test_outline_small_file_skip(tmp_path: Path) -> None:
+    _write(tmp_path / "small.py", "def f():\n    pass\n")
+    proc = _run_graph(tmp_path, "--outline", "small.py")
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == (
+        "OUTLINE SKIPPED: small.py has 2 lines (<= 400) \u2014 view_file it directly."
+    )
+
+
+def test_outline_python_and_js(tmp_path: Path) -> None:
+    py = ['"""Big module."""', "MAX_ITEMS = 50", "_cache = {}", ""]
+    for c in range(4):
+        py += [f"class Svc{c}(Base):", f'    """Service number {c} handles things."""']
+        for m in range(6):
+            py += [f"    def op{m}(self, x: int = 1) -> int:", '        """Do op."""']
+            py += [f"        y = self.client.fetch(x, timeout=30, retries={k}, backoff=0.5)" for k in range(4)] + ["        return y", ""]
+    for f in range(30):
+        py += [f"async def helper{f}(a, *, b=None):"] + [f"    v{k} = await transport.request(a, payload=b, attempt={k})" for k in range(6)] + ["    return a", ""]
+    _write(tmp_path / "big.py", "\n".join(py) + "\n")
+    proc = _run_graph(tmp_path, "--outline", "big.py")
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    assert out.startswith(f"# OUTLINE big.py ({len(py)} lines) \u2014 READ-ONLY neighbor scouting.")
+    assert "L2 MAX_ITEMS = 50" in out and "_cache" not in out
+    assert "class Svc0(Base)  # Service number 0 handles things." in out
+    assert "\n  L" in out and "def op5(self, x: int = 1) -> int" in out
+    assert "async def helper29(a, *, b = None)" in out and "self.client" not in out
+    assert len(out.encode()) < 0.25 * (tmp_path / "big.py").stat().st_size
+
+    js = ["import { a } from './a';", "export const LIMIT = 10;", ""]
+    for c in range(6):
+        js += [f"export class View{c} {{"]
+        for m in range(5):
+            js += [f"  render{m}(ctx) {{", "    if (ctx) {"] + [f"      ctx.draw({k});" for k in range(10)]
+            js += ["    }", "    return ctx;", "  }"]
+        js += ["}", ""]
+    js += ["function main() {", "  const local = 1;", "  return local;", "}"]
+    _write(tmp_path / "app.js", "\n".join(js) + "\n")
+    out_js = _run_graph(tmp_path, "--outline", "app.js").stdout
+    assert out_js.startswith("# OUTLINE app.js (")
+    for needle in ("L2 export const LIMIT = 10;", "L4 export class View0 {", "  render4(ctx) {", "function main() {"):
+        assert needle in out_js
+    assert "if (ctx)" not in out_js and "const local" not in out_js and "ctx.draw" not in out_js
+    assert len(out_js.encode()) < 0.25 * (tmp_path / "app.js").stat().st_size

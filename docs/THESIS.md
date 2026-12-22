@@ -61,7 +61,18 @@ PromptPrism's effectiveness scales with the reasoning quality of the model runni
 
 ---
 
-## 5. When NOT to Use PromptPrism
+## 5. Hand-in-Hand Verification: Machine Invariants + Human Eyes
+
+Once fast, deterministic CLI gates pass (`python scripts/bb_test.py`, `bb_3d.py --check`, `repo_graph.py --verify-couplings` — **~15 tokens** of stdout), spinning up headless Playwright/browser loops and inspecting multiple mocked PNGs during interactive pairing often burns **5k–40k tokens** to approximate what the human can judge with 100× sharper taste in 5 seconds inside the real app.
+
+PromptPrism therefore splits verification along the same **Two-Axis Split**:
+- **Machine keeps (always automated):** Unit/integration tests, CSP/syntax checks, cross-language coupling asserts, and 3D physics/geometry invariants that humans cannot eyeball.
+- **Human takes over (interactive default):** Trying live UI flows and judging layout, feel, and polish via a **3-bullet Human Smoke Checklist** handed back right after `PASS [...]`.
+- **Autonomous `Mode 2b` browser QA (opt-in):** Reserved for unattended runs, explicit user visual-QA requests, or inspecting human-supplied screenshots.
+
+---
+
+## 6. When NOT to Use PromptPrism
 
 Credible tools know their boundaries. PromptPrism's **3-Gate Auto-Bypass Router** explicitly skips invocation (`0` extra tokens) when:
 

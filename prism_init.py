@@ -2,7 +2,7 @@
 """PromptPrism v2 — Portable Zero-Dependency Antigravity Workspace Installer.
 
 Usage:
-  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--with-hooks] [--dry-run] [--force-scripts]
+  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--with-hooks] [--with-3d] [--dry-run] [--force-scripts]
 
 Safely installs deterministic PromptPrism v2 customizations (`prompt-prism.md`,
 `scout-medic.md`, `skills/baton/SKILL.md`, `scripts/repo_graph.py`, `scripts/bb_test.py`,
@@ -11,6 +11,12 @@ Safely installs deterministic PromptPrism v2 customizations (`prompt-prism.md`,
 (`.blackbox/`). Optional MCP App telemetry dashboard (`prism-telemetry-ui`) is opt-in via
 `--with-ui` so CLI-only workspaces pay zero MCP schema tokens by default. Never overwrites
 existing `AGENTS.md`, `.agents/founder_dna.md`, or `~/.gemini/AGENTS.md`.
+
+`--with-hooks` registers PreToolUse guards for Claude Code (`Bash` + `Read`, per-matcher
+idempotent upgrade), Cursor, and OpenCode. (Google Antigravity and Codex CLI do not execute
+Claude/OpenCode hooks; they rely on `context-hygiene.md` and `AGENTS.md`.)
+`--with-3d` (opt-in) installs `scripts/bb_3d.py` for `bb_test.py --kind 3d` and the large
+3D-artifact read redirect; it never touches an existing `.agents/bb_test.json`.
 """
 
 from __future__ import annotations
@@ -38,6 +44,9 @@ SCRIPT_FILES: tuple[tuple[str, str], ...] = (
     ("scripts/bb_test.py", "scripts/bb_test.py"),
     ("scripts/prism_gain.py", "scripts/prism_gain.py"),
 )
+
+# Optional 3D artifact checker (installed ONLY when --with-3d is passed; same sync as scripts).
+THREE_D_FILES: tuple[tuple[str, str], ...] = (("scripts/bb_3d.py", "scripts/bb_3d.py"),)
 
 # Non-destructive workspace scaffolds (created ONLY if missing; never overwritten).
 SCAFFOLD_FILES: tuple[tuple[str, str], ...] = (
@@ -73,6 +82,7 @@ HOOK_FILES: tuple[tuple[str, str, bool], ...] = (
     ("templates/hooks/opencode-prism-guard.js", ".opencode/plugins/prism-guard.js", False),
 )
 HOOK_GUARD_MARKER = "prism_guard.py"
+CLAUDE_GUARD_MATCHERS: tuple[str, ...] = ("Bash", "Read")
 CLAUDE_SETTINGS_REL = ".claude/settings.json"
 CURSOR_HOOKS_REL = ".cursor/hooks.json"
 
@@ -202,16 +212,36 @@ def _has_claude_guard(entries: list[Any]) -> bool:
     return False
 
 
+def _entry_has_guard(entry: Any) -> bool:
+    return isinstance(entry, dict) and _has_claude_guard([entry])
+
+
+def _claude_guarded_matchers(entries: list[Any]) -> set[str]:
+    """Return which of CLAUDE_GUARD_MATCHERS already route to prism_guard.py."""
+    covered: set[str] = set()
+    for entry in entries:
+        if not _entry_has_guard(entry):
+            continue
+        matcher = entry.get("matcher")
+        if not isinstance(matcher, str) or matcher.strip() in ("", "*"):
+            covered.update(CLAUDE_GUARD_MATCHERS)  # match-all entry covers every tool
+            continue
+        parts = {p.strip() for p in matcher.split("|")}
+        covered.update(m for m in CLAUDE_GUARD_MATCHERS if m in parts)
+    return covered
+
+
 def _merge_claude_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, str]:
-    guard_entry: dict[str, Any] = {
-        "matcher": "Bash",
-        "hooks": [
-            {
-                "type": "command",
-                "command": f"{py_cmd} .agents/hooks/prism_guard.py --harness claude",
-            }
-        ],
-    }
+    def _guard_entry(matcher: str) -> dict[str, Any]:
+        return {
+            "matcher": matcher,
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": f"{py_cmd} .agents/hooks/prism_guard.py --harness claude",
+                }
+            ],
+        }
 
     if dst.exists():
         try:
@@ -243,20 +273,21 @@ def _merge_claude_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, s
                 "detail": "unexpected PreToolUse schema (preserved)",
             }
 
-        if _has_claude_guard(pre_tool):
+        missing = [m for m in CLAUDE_GUARD_MATCHERS if m not in _claude_guarded_matchers(pre_tool)]
+        if not missing:
             return {
                 "action": "UNCHANGED",
                 "path": str(dst),
                 "detail": "prism_guard.py already registered",
             }
 
-        pre_tool.append(guard_entry)
+        pre_tool.extend(_guard_entry(m) for m in missing)
         action = "UPDATE"
-        detail = "merged PreToolUse Bash guard"
+        detail = f"merged PreToolUse {'+'.join(missing)} guard"
     else:
-        data = {"hooks": {"PreToolUse": [guard_entry]}}
+        data = {"hooks": {"PreToolUse": [_guard_entry(m) for m in CLAUDE_GUARD_MATCHERS]}}
         action = "CREATE"
-        detail = "added PreToolUse Bash guard"
+        detail = f"added PreToolUse {'+'.join(CLAUDE_GUARD_MATCHERS)} guard"
 
     payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     if not dry_run:
@@ -379,6 +410,7 @@ def install_workspace(
     install_global_rule: bool = False,
     with_ui: bool = False,
     with_hooks: bool = False,
+    with_3d: bool = False,
     dry_run: bool = False,
     force_scripts: bool = False,
     init_agents: bool = False,
@@ -415,6 +447,30 @@ def install_workspace(
                 executable=True,
             )
         )
+
+    # 2b. Optional 3D artifact checker (opt-in via --with-3d; never touches .agents/bb_test.json)
+    if with_3d:
+        for src_rel, dst_rel in THREE_D_FILES:
+            src_3d = kit_root / src_rel
+            if not src_3d.is_file():
+                actions.append(
+                    {
+                        "action": "SKIP",
+                        "path": str(target_abs / dst_rel),
+                        "detail": f"kit source missing: {src_3d.as_posix()} (--with-3d skipped)",
+                    }
+                )
+                continue
+            actions.append(
+                _sync_file(
+                    src_3d,
+                    target_abs / dst_rel,
+                    allow_overwrite=force_scripts,
+                    dry_run=dry_run,
+                    reason_skip="differs from kit (pass --force-scripts to overwrite)",
+                    executable=True,
+                )
+            )
 
     # 3. Non-destructive scaffolds (never overwrite)
     for src_rel, dst_rel in SCAFFOLD_FILES:
@@ -550,7 +606,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--with-hooks",
         action="store_true",
-        help="Opt-in: install cross-harness shell guard hooks for Claude Code, Cursor, and OpenCode.",
+        help="Opt-in: install PreToolUse guards for Claude Code, Cursor, and OpenCode (not executed by Antigravity/Codex).",
+    )
+    parser.add_argument(
+        "--with-3d",
+        action="store_true",
+        help="Opt-in: install scripts/bb_3d.py (bb_test.py --kind 3d; .gcode/.stl/.step checks).",
     )
     parser.add_argument(
         "--dry-run",
@@ -580,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
             install_global_rule=args.install_global_rule,
             with_ui=args.with_ui,
             with_hooks=args.with_hooks,
+            with_3d=args.with_3d,
             dry_run=args.dry_run,
             force_scripts=args.force_scripts,
             init_agents=args.init_agents,

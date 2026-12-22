@@ -41,7 +41,7 @@ BUSY_TIMEOUT_MS = 300
 
 WRITE_MAP_MODES = frozenset({"write-map", "write_map"})
 IMPACT_LOCK_MODES = frozenset({"impact", "lock-check", "lock_check"})
-VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd")
+VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd", "3d")
 
 OPT_OUT_VALUES = frozenset({"0", "false", "no", "off"})
 

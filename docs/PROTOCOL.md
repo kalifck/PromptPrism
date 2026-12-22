@@ -59,12 +59,14 @@ Cross-language, binary/buffer, IPC, or CLI edges invisible to Python AST imports
 
 > **Hard Rule — Pin 1 Warm `@prompt-prism` Per Session:** An idle subagent costs `0` tokens and preserves its KV/prefix cache of 3-tier memory, AST graphs, and reference assets. NEVER kill it between turns or spawn duplicates on follow-ups. **Re-spawn `@prompt-prism` ONLY on:** (1) server/session restart, (2) model change, (3) explicit user cancel, or (4) context bloat `>50%` (cluttered with superseded plans). On Turn 2+, it stays warm, runs the Disk-Delta Sensor (`git status --porcelain` + `git diff --stat`), and inspects delta-only.
 
-| Harness | Installed File Path | First Call (Cold Start) | Every Follow-Up (Warm Reuse) |
+> **Host vs. Harness Note:** Multi-provider GUI hosts like **T3 Code** can run Antigravity, Claude Code, OpenCode, or Codex CLI backends. Use the row below matching the active **agent harness** in your session. Opt-in `--with-hooks` (`PreToolUse` guards) execute on **Claude Code, Cursor, and OpenCode** only; **Antigravity and Codex CLI** rely on `context-hygiene.md` / `AGENTS.md`.
+
+| Agent Harness | Installed File Path | First Call (Cold Start) | Every Follow-Up (Warm Reuse) |
 |---|---|---|---|
-| **Antigravity IDE (v2 Kit)** | `.agents/agents/prompt-prism.md` *(+ `scout-medic.md`, `.agents/skills/baton/SKILL.md`)* | `invoke_subagent(TypeName="prompt-prism", ...)` → save `conversationId` | `send_message(Recipient=<conversationId>, Message=...)` *(call `manage_subagents(Action="list")` after `/compact` to recover ID)* |
+| **Antigravity (v2 Kit)** | `.agents/agents/prompt-prism.md` *(+ `scout-medic.md`, `.agents/skills/baton/SKILL.md`)* | `invoke_subagent(TypeName="prompt-prism", ...)` → save `conversationId` | `send_message(Recipient=<conversationId>, Message=...)` *(call `manage_subagents(Action="list")` after `/compact` to recover ID)* |
 | **Claude Code** | `.claude/agents/prompt-prism.md` | `Task(subagent_type="prompt-prism", ...)` → save `agentId` | `resume=<agentId>` or `SendMessage` to the same `agentId` |
-| **OpenCode / T3 Code** | `.opencode/agents/prism.md` *(or global `~/.config/opencode/agents/prism.md`)* | Spawn via `@prism` or `task` tool → save `task_id` / `session_id` | Pass saved `task_id` / `session_id` back to resume the exact child session |
-| **Cursor / Codex** | `.cursor/rules/prompt-prism.mdc` | Reference rule on complex/multi-file tasks | Keep pre-code checklist active in same session |
+| **OpenCode** | `.opencode/agents/prism.md` *(or global `~/.config/opencode/agents/prism.md`)* | Spawn via `@prism` or `subagent` tool → save `sessionID` | Pass saved `sessionID` back to resume the exact child session |
+| **Cursor / Codex CLI** | `.cursor/rules/prompt-prism.mdc` *(+ `AGENTS.md`)* | Reference rule on complex/multi-file tasks | Keep pre-code checklist active in same session |
 
 **Worker Cache Heuristic (Without Overdoing It):**
 - **Reuse warm (`send_message`):** Follow-ups touching the **same files** within the warm cache window (polish rounds, immediate Wave 2 extensions on a file that worker just authored, or sequential edits in a shared core module).
@@ -79,7 +81,7 @@ Cross-language, binary/buffer, IPC, or CLI edges invisible to Python AST imports
 - **CALL `@prompt-prism` (`Mode 1–4`):**
   1. **`Mode 1` — Wish → Reality Pre-Code Crucible:** Multi-file (`3+`), cross-layer, new architecture, or ambiguous high-level goals.
   2. **`Mode 2` — Falsification Ratchet Chair:** Disk-Delta Sensor + adversarial diff audit against `AGENTS.md`, `.agents/couplings.json`, and mechanical `0. PRISM ACK`.
-  3. **`Mode 2b` — Visual Eyeball Sign-Off:** Disk-Delta Sensor + fast screenshot audit (`view_file`/`Read`) on UI/visual PRs before commit.
+  3. **`Mode 2b` — Visual Eyeball Sign-Off (Opt-In / Unattended / Human-Supplied Screenshot):** Disk-Delta Sensor + fast screenshot audit (`view_file`/`Read`) when explicitly requested, on unattended runs, or when the human shares a screenshot. In interactive sessions after green deterministic CLI tests (`bb_test.py`, `bb_3d.py`, `--verify-couplings`), default to a **3-bullet Human Smoke Checklist** instead of burning tokens on headless browser loops.
   4. **`Mode 3` — 2-Strike Rescue:** Disk-Delta Sensor + drop sunk-cost assumptions + inspect `repo_graph.py` (dirty-file resilient) / `bb_test.py --show` / `BATON.md` `GRAVEYARD` for the cleanest surgical pivot.
   5. **`Mode 4` — Brainstorm Partner:** Debate tradeoffs across 1–2 turns (`send_message`) until aligned.
 

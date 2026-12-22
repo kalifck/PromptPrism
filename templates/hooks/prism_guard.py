@@ -14,6 +14,10 @@ Bypass rules (exit 0 with no output):
   - `scripts/bb_test.py` does not exist in the workspace `cwd`
   - stdin payload is empty, malformed, non-shell, or lacks a command
   - command invokes `bb_test.py` or passes `--version` / `--help`
+
+Read redirect (Claude `Read` tool): un-ranged reads (no `offset`/`limit`) of
+`.gcode/.gco/.stl/.step/.stp` files > 32 KB are blocked with a 1-line hint to
+`scripts/bb_3d.py --summary` ONLY when `scripts/bb_3d.py` exists in a workspace root.
 """
 
 from __future__ import annotations
@@ -44,6 +48,10 @@ SHELL_TOOL_NAMES = frozenset(
 )
 
 BLOCKED_DIRECT_RUNNERS = frozenset({"pytest", "ruff", "mypy", "pyright", "tsc"})
+READ_TOOL_NAMES = frozenset({"read"})
+LARGE_3D_SUFFIXES = frozenset({".gcode", ".gco", ".stl", ".step", ".stp"})
+LARGE_3D_MIN_BYTES = 32_768
+READ_BLOCK_PREFIX = "Blocked full read of "
 HELP_VERSION_FLAGS = frozenset({"--version", "--help", "-h", "-V"})
 
 ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir"})
@@ -372,6 +380,8 @@ def detect_bare_runner(command: str) -> str | None:
 
 def format_redirect_message(tool: str) -> str:
     """Return a concise 1-line redirect instructing the agent to use scripts/bb_test.py."""
+    if tool.startswith(READ_BLOCK_PREFIX):
+        return tool  # Read-redirect results already carry the full 1-line message.
     return REDIRECT_HINTS.get(
         tool,
         f'Blocked bare {tool}: use python scripts/bb_test.py --cmd "{tool} ..." instead.',
@@ -424,16 +434,81 @@ def _has_bb_test(roots: list[Path], default_cwd: Path | None = None) -> bool:
     return False
 
 
+def _payload_roots(payload: dict[str, Any]) -> list[Path]:
+    roots: list[Path] = []
+    cwd_val = payload.get("cwd")
+    if isinstance(cwd_val, str) and cwd_val.strip():
+        roots.append(Path(cwd_val))
+    ws_roots = payload.get("workspace_roots")
+    if isinstance(ws_roots, list):
+        roots.extend(Path(e) for e in ws_roots if isinstance(e, str) and e.strip())
+    return roots
+
+
+def evaluate_read_payload(payload: Any, *, default_cwd: Path | None = None) -> str | None:
+    """Return a 1-line block message for an un-ranged read of a large 3D artifact, else None."""
+    if not isinstance(payload, dict):
+        return None
+    tool_name = payload.get("tool_name")
+    if not isinstance(tool_name, str) or tool_name.strip().lower() not in READ_TOOL_NAMES:
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    if tool_input.get("offset") is not None or tool_input.get("limit") is not None:
+        return None  # Ranged reads are already bounded.
+    raw_path = tool_input.get("file_path") or tool_input.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    file_path = Path(raw_path.strip())
+    if file_path.suffix.lower() not in LARGE_3D_SUFFIXES:
+        return None
+
+    roots = _payload_roots(payload) or [default_cwd or Path.cwd()]
+    if not any(_is_file(root / "scripts" / "bb_3d.py") for root in roots):
+        return None
+
+    candidates = [file_path] if file_path.is_absolute() else [root / file_path for root in roots]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                size = cand.stat().st_size
+                break
+        except OSError:
+            continue
+    else:
+        return None
+    if size <= LARGE_3D_MIN_BYTES:
+        return None
+
+    shown = raw_path.strip().replace("\\", "/")
+    return (
+        f"{READ_BLOCK_PREFIX}{file_path.name} ({size // 1024} KB): use python scripts/bb_3d.py "
+        f"--summary {shown} then --slice ... (or Read with offset/limit)."
+    )
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def evaluate_payload(
     payload: Any,
     *,
     env: Mapping[str, str] | None = None,
     default_cwd: Path | None = None,
 ) -> str | None:
-    """Return blocked tool name if payload should be blocked, else None."""
+    """Return blocked tool name (or full read-redirect message) if payload should be blocked."""
     active_env = os.environ if env is None else env
     if active_env.get("PRISM_BB_ACTIVE") == "1":
         return None
+
+    read_block = evaluate_read_payload(payload, default_cwd=default_cwd)
+    if read_block is not None:
+        return read_block
 
     command, roots = extract_command_and_roots(payload)
     if not command:
@@ -485,9 +560,14 @@ def main(argv: list[str] | None = None) -> int:
 
     msg = format_redirect_message(blocked_tool)
     if args.harness == "cursor":
+        user_msg = (
+            "PromptPrism guard redirected a full 3D artifact read to scripts/bb_3d.py."
+            if blocked_tool.startswith(READ_BLOCK_PREFIX)
+            else f"PromptPrism guard redirected bare {blocked_tool} to scripts/bb_test.py."
+        )
         response = {
             "permission": "deny",
-            "user_message": f"PromptPrism guard redirected bare {blocked_tool} to scripts/bb_test.py.",
+            "user_message": user_msg,
             "agent_message": msg,
         }
         print(json.dumps(response, separators=(",", ":")))

@@ -498,3 +498,188 @@ def test_invalid_kind_and_unknown_profile_return_exit_2(tmp_path: Path) -> None:
     p_bad_prof = _run_bb(tmp_path, "--profile", "does_not_exist")
     assert p_bad_prof.returncode == 2
     assert "Unknown profile" in p_bad_prof.stderr
+
+
+_STUB_BB_3D = (
+    "import sys\n"
+    "args = sys.argv[1:]\n"
+    "assert args and args[0] == '--check', args\n"
+    "if '--clean' in args:\n"
+    "    print('parts/bracket.gcode: 18234 moves, 212 layers')\n"
+    "    print('0 errors (2 files checked)')\n"
+    "    sys.exit(0)\n"
+    "print('parts/bracket.gcode:4120: [BLOB] 14 retractions within 0.8mm at X41.2 Y17.0 (layer 37)')\n"
+    "print('parts/bracket.gcode:9001: [PLUNGE] Z drops 0.6mm mid-layer')\n"
+    "print('parts/lid.stl:0: [OPEN_MESH] 3 boundary edges')\n"
+    "print('3 errors (2 files checked)')\n"
+    "sys.exit(1)\n"
+)
+
+
+def test_kind_3d_builtin_default_pass_fail_recall_and_missing_script(tmp_path: Path) -> None:
+    # Missing scripts/bb_3d.py -> clear usage error, exit 2
+    p_missing = _run_bb(tmp_path, "--kind", "3d", "parts/bracket.gcode")
+    assert p_missing.returncode == 2
+    assert "scripts/bb_3d.py" in p_missing.stderr
+    assert p_missing.stdout == ""
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "bb_3d.py").write_text(_STUB_BB_3D, encoding="utf-8")
+
+    p_ok = _run_bb(tmp_path, "--kind", "3d", "parts/bracket.gcode", "--clean")
+    assert p_ok.returncode == 0, p_ok.stderr
+    ok_lines = p_ok.stdout.strip().splitlines()
+    assert len(ok_lines) == 1
+    assert ok_lines[0].startswith("PASS [3d | 0 errors (2 files checked) | ")
+    assert ok_lines[0].endswith("s]")
+    cmd_line = (tmp_path / ".blackbox" / "latest_raw.log").read_text(encoding="utf-8").splitlines()[0]
+    assert "bb_3d.py --check parts/bracket.gcode --clean" in cmd_line.replace("\\", "/")
+
+    p_bad = _run_bb(tmp_path, "--kind", "3d", "parts/bracket.gcode")
+    assert p_bad.returncode == 1
+    bad_lines = p_bad.stdout.strip().splitlines()
+    assert len(bad_lines) == 3
+    assert bad_lines[0].startswith("NO PASS [3d | 3 failed |")
+    assert bad_lines[1].startswith("First fail: parts/bracket.gcode:4120 -> [BLOB] 14 retractions")
+    assert bad_lines[1].endswith("(@ parts/bracket.gcode:4120)")
+    assert bad_lines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+
+    p_show = _run_bb(tmp_path, "--show", "1")
+    assert p_show.returncode == 0, p_show.stderr
+    assert "[BLOB]" in p_show.stdout and "[PLUNGE]" not in p_show.stdout
+    p_show3 = _run_bb(tmp_path, "--show", "3")
+    assert "parts/lid.stl" in p_show3.stdout and "[OPEN_MESH]" in p_show3.stdout
+
+    # Profiles may declare kind "3d" (with or without an explicit cmd)
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "bb_test.json").write_text(
+        json.dumps({"profiles": {"print": {"kind": "3d"}}}), encoding="utf-8"
+    )
+    p_prof = _run_bb(tmp_path, "--profile", "print", "parts/bracket.gcode", "--clean")
+    assert p_prof.returncode == 0, p_prof.stderr
+    assert p_prof.stdout.startswith("PASS [3d | ")
+
+    rows = _query_events(tmp_path)
+    bb_rows = [r for r in rows if r[0] == "bb_test"]
+    assert [r[6] for r in bb_rows] == ["3d", "3d", "3d"]
+    assert bb_rows[1][5] == "parts/bracket.gcode:4120"
+    assert bb_rows[0][1] == "bb_3d --check parts/bracket.gcode --clean"
+
+
+def test_default_pytest_invocation_never_injects_quiet_flag(tmp_path: Path) -> None:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import bb_test  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+    _, cmd, use_shell, target, _, _ = bb_test._resolve_invocation(
+        tmp_path, custom_cmd=None, kind=None, profile=None, diff_cap=None, extra_args=["tests/"]
+    )
+    assert use_shell is False
+    assert isinstance(cmd, list)
+    assert cmd[1:3] == ["-m", "pytest"]
+    assert "-q" not in cmd and "--quiet" not in cmd
+    assert "--tb=short" in cmd
+    assert target == "tests/"
+
+
+def test_strike2_excerpt_capped_prefers_assertions_and_logs_meta(tmp_path: Path) -> None:
+    # Deep recursion produces a long traceback; the excerpt must stay <= 12 lines.
+    (tmp_path / "test_deep.py").write_text(
+        "def _deep(n: int):\n"
+        "    if n == 0:\n"
+        "        value = {'k': 1}\n"
+        "        assert value == {'k': 2}, 'cap_marker'\n"
+        "    _deep(n - 1)\n\n"
+        "def test_deep():\n"
+        "    _deep(30)\n",
+        encoding="utf-8",
+    )
+    p1 = _run_bb(tmp_path, "test_deep.py")
+    assert len(p1.stdout.strip().splitlines()) == 3
+    p2 = _run_bb(tmp_path, "test_deep.py")
+    lines = p2.stdout.strip().splitlines()
+    assert lines[3] == "Auto-slice (strike 2):"
+    excerpt = lines[3:]
+    assert 2 <= len(excerpt) <= 12
+    assert any(ln.startswith("E ") for ln in excerpt)
+    assert "cap_marker" in "\n".join(excerpt)
+    # Prefers assertion-bearing lines over blind tail of recursion frames
+    assert sum(1 for ln in excerpt if "_deep(n - 1)" in ln) <= 1
+
+    db = sqlite3.connect(str(tmp_path / ".blackbox" / "prism_metrics.db"))
+    try:
+        metas = [r[0] for r in db.execute("SELECT meta_json FROM events WHERE tool='bb_test' ORDER BY id")]
+    finally:
+        db.close()
+    assert metas[0] in ("", None)
+    meta2 = json.loads(metas[1])
+    expected = len(("\n" + "\n".join(excerpt)).encode("utf-8"))
+    assert meta2["strike2_bytes"] == expected
+    assert meta2["strike2_lines"] == len(excerpt)
+
+    # --show in between suppresses the excerpt
+    _run_bb(tmp_path, "--show", "1", "--max-lines", "5")
+    p3 = _run_bb(tmp_path, "test_deep.py")
+    assert len(p3.stdout.strip().splitlines()) == 3
+
+
+def test_strike2_generic_diagnostic_tail_is_capped(tmp_path: Path) -> None:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import bb_test  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+    tb = "\n".join(f"frame {i}" for i in range(50)) + "\n" + ("y" * 5000)
+    out = bb_test._build_strike2_lines(tb)
+    assert out[0] == "Auto-slice (strike 2):"
+    assert len(out) == 1 + bb_test.STRIKE2_TAIL_LINES
+    assert all(len(ln) <= bb_test.STRIKE2_LINE_CHARS for ln in out)
+    assert bb_test._build_strike2_lines("") == []
+
+
+def test_kind_diff_collapses_prebundled_dashboard_html_to_one_line(tmp_path: Path) -> None:
+    def _git(*args: str) -> None:
+        proc = subprocess.run(["git", *args], cwd=str(tmp_path), capture_output=True, text=True, encoding="utf-8")
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
+
+    _git("init")
+    _git("config", "user.email", "prism-test@example.com")
+    _git("config", "user.name", "Prism Test")
+    _git("config", "core.autocrlf", "false")
+    rel = Path("plugins") / "prism-telemetry-ui" / "ui" / "dashboard.html"
+    dst = tmp_path / rel
+    dst.parent.mkdir(parents=True)
+    dst.write_text("<!DOCTYPE html><html><body>v1</body></html>\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "init")
+
+    real_bundle = REPO_ROOT / rel
+    if real_bundle.is_file():
+        dst.write_bytes(real_bundle.read_bytes())
+    else:
+        dst.write_text("<html><script>" + ("var a=1;" * 9000) + "</script></html>\n", encoding="utf-8")
+
+    p = _run_bb(tmp_path, "--kind", "diff")
+    assert p.returncode == 0, p.stderr
+    out_lines = p.stdout.strip().splitlines()
+    assert len(out_lines) == 1
+    assert out_lines[0].startswith("[COLLAPSED #1] plugins/prism-telemetry-ui/ui/dashboard.html (")
+    assert out_lines[0].endswith("-> Slice: python scripts/bb_test.py --show 1 --max-lines 40")
+
+    p_show = _run_bb(tmp_path, "--show", "1", "--max-lines", "6")
+    assert p_show.returncode == 0, p_show.stderr
+    show_lines = p_show.stdout.strip().splitlines()
+    assert len(show_lines) <= 6
+    assert show_lines[0].startswith("SLICE: plugins/prism-telemetry-ui/ui/dashboard.html")
+
+    # Generic rule: any >64 KB .html section collapses even under a raised diff cap
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import bb_test  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+    big_html = ["diff --git a/web/app.html b/web/app.html", "+++ b/web/app.html"] + ["+<p>x</p>" * 10] * 1000
+    res = bb_test.process_diff_output("\n".join(big_html) + "\n", diff_cap=10_000_000)
+    assert res["collapsed_count"] == 1
+    assert res["emitted"].startswith("[COLLAPSED #1] web/app.html (")

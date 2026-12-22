@@ -7,6 +7,8 @@ structured indexed failures into `.blackbox/latest_fail.json`, and enforces a mi
 stdout contract:
 - Test exit code 0 -> strictly 1 line: `PASS [<summary> | <elapsed>s]`
 - Non-test exit code 0 -> strictly 1 line: `PASS [<kind> | <summary> | <elapsed>s]`
+- `--kind 3d` without --cmd/profile runs `python scripts/bb_3d.py --check [args...]`
+  (wire: `<file>:<line>: [<CODE>] <msg>`; exit 2 if scripts/bb_3d.py is missing).
 - Non-zero exit -> strictly <= 3 lines (+ optional <= 12-line Strike-2 auto-slice on
   consecutive un-recalled identical failure within 30 minutes):
     NO PASS [<failed_count> failed | <elapsed>s]              (test)
@@ -36,8 +38,10 @@ DEFAULT_DIFF_CAP_BYTES = 12_000
 DEFAULT_DIFF_MAX_LINE_CHARS = 2_000
 STRIKE2_WINDOW_S = 1800.0
 STRIKE2_TAIL_LINES = 10
+STRIKE2_LINE_CHARS = 240
+COLLAPSE_HTML_BYTES = 65_536
 
-VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd")
+VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd", "3d")
 
 COLLAPSE_LOCKFILE_NAMES = frozenset(
     {
@@ -457,6 +461,9 @@ def _should_collapse_diff_file(
         return True
     if norm.endswith("/ui/dashboard.html") or norm == "ui/dashboard.html":
         return True
+    # Pre-bundled single-file HTML apps (inlined JS/CSS) collapse even under a raised diff cap.
+    if norm.endswith((".html", ".htm")) and section_bytes > COLLAPSE_HTML_BYTES:
+        return True
     if section_bytes > diff_cap:
         return True
     if any(len(ln) > max_line_chars for ln in section_lines):
@@ -704,7 +711,7 @@ def _resolve_invocation(
         resolved_kind = explicit_kind or prof_kind
         if resolved_cmd_str is None:
             resolved_cmd_str = prof_cmd
-        if not resolved_cmd_str and resolved_kind != "diff":
+        if not resolved_cmd_str and resolved_kind not in ("diff", "3d"):
             raise ValueError(f"Profile {profile!r} has no command configured")
     elif custom_cmd is not None:
         resolved_kind = explicit_kind or "cmd"
@@ -722,6 +729,8 @@ def _resolve_invocation(
                 resolved_cmd_str = entry
             elif isinstance(entry, dict) and entry.get("cmd"):
                 resolved_cmd_str = str(entry["cmd"])
+            elif resolved_kind == "3d":
+                resolved_cmd_str = None  # built-in default: scripts/bb_3d.py --check
             else:
                 raise ValueError(
                     f"No command configured for --kind {resolved_kind!r}; "
@@ -737,6 +746,15 @@ def _resolve_invocation(
         cmd, use_shell = _split_cmd_string(resolved_cmd_str, extra_args)
     elif resolved_kind == "diff":
         cmd = ["git", "diff", *extra_args]
+        use_shell = False
+    elif resolved_kind == "3d":
+        bb_3d = root / "scripts" / "bb_3d.py"
+        if not bb_3d.is_file():
+            raise ValueError(
+                f"--kind 3d needs scripts/bb_3d.py (not found under {root.as_posix()}); "
+                "install it via prism_init.py --with-3d or pass --cmd"
+            )
+        cmd = [sys.executable, str(bb_3d), "--check", *extra_args]
         use_shell = False
     else:
         has_tb = any(a == "--tb" or a.startswith("--tb=") for a in extra_args)
@@ -787,6 +805,9 @@ def _normalize_cmd_target(
         if extra_args:
             return " ".join(["git", "diff", *(arg.replace("\\", "/") for arg in extra_args)])
         return "git diff"
+    if kind == "3d":
+        tail = " ".join(arg.replace("\\", "/") for arg in extra_args)
+        return f"bb_3d --check {tail}".rstrip()
     targets: list[str] = []
     skip_next = False
     for arg in extra_args:
@@ -849,11 +870,27 @@ def _should_trigger_strike2(
 
 
 def _build_strike2_lines(traceback_text: str) -> list[str]:
-    non_empty = [ln for ln in traceback_text.splitlines() if ln.strip()]
-    tail = non_empty[-STRIKE2_TAIL_LINES:]
-    if not tail:
+    """Header + <= STRIKE2_TAIL_LINES lines, preferring assertion-bearing lines over a blind tail."""
+    non_empty = [ln.rstrip() for ln in traceback_text.splitlines() if ln.strip()]
+    if not non_empty:
         return []
-    return ["Auto-slice (strike 2):", *tail]
+    picked: set[int] = set()
+    for i, ln in enumerate(non_empty):
+        if ln.startswith("E ") or ln.lstrip().startswith("assert "):
+            picked.add(i)
+            # Pytest `>` source line feeding this assertion, and the file:line footer after it.
+            for j in range(i - 1, max(-1, i - 6), -1):
+                if non_empty[j].startswith(">"):
+                    picked.add(j)
+                    break
+            if i + 1 < len(non_empty) and RE_FILE_LINE_PYTEST.match(non_empty[i + 1].strip()):
+                picked.add(i + 1)
+    if picked:
+        body = [non_empty[i] for i in sorted(picked)][-STRIKE2_TAIL_LINES:]
+    else:
+        body = non_empty[-STRIKE2_TAIL_LINES:]
+    body = [_clean_single_line(ln, STRIKE2_LINE_CHARS) if len(ln) > STRIKE2_LINE_CHARS else ln for ln in body]
+    return ["Auto-slice (strike 2):", *body]
 
 
 def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
@@ -1140,13 +1177,21 @@ def run_blackbox(
         f"Slice: python scripts/bb_test.py --show 1 --max-lines {DEFAULT_MAX_LINES}",
     ]
 
+    strike2_meta: dict[str, Any] | None = None
     if _should_trigger_strike2(
         prev_fail,
         kind=resolved_kind,
         first_fail_id=raw_first_id,
         now_ts=now_ts,
     ):
-        out_lines.extend(_build_strike2_lines(str(first.get("traceback", ""))))
+        strike_lines = _build_strike2_lines(str(first.get("traceback", "")))
+        if strike_lines:
+            out_lines.extend(strike_lines)
+            # Bytes the excerpt adds to stdout (incl. its joining newlines); already in emitted_bytes.
+            strike2_meta = {
+                "strike2_bytes": sum(len(("\n" + ln).encode("utf-8")) for ln in strike_lines),
+                "strike2_lines": len(strike_lines),
+            }
 
     emitted = "\n".join(out_lines)
     print(emitted)
@@ -1160,6 +1205,7 @@ def run_blackbox(
         elapsed_ms=elapsed_ms,
         first_fail_id=raw_first_id,
         kind=resolved_kind,
+        **({"meta_json": strike2_meta} if strike2_meta else {}),
     )
     return exit_code
 

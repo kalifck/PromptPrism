@@ -1,13 +1,21 @@
 {
   "version": 1,
-  "_guide": "Declare cross-language, IPC, binary/buffer, schema, or CLI edges invisible to Python AST imports. Loaded by scripts/repo_graph.py.",
+  "_guide": "Declare cross-language, IPC, binary/buffer, schema, or CLI edges invisible to Python AST imports. Loaded by scripts/repo_graph.py. Optional `asserts` make an edge executable: `python scripts/repo_graph.py --verify-couplings` (mode `equal`: first capture identical across sources; `same_set`: all captures form the same set; missing file / no match = failure).",
   "_example": {
     "source": "backend/api/schema.py",
     "target": "frontend/src/types/api.ts",
     "kind": "wire_contract",
     "contract": "JSON keys: id, status, updated_at (ISO-8601 UTC)",
     "bidirectional": true,
-    "symbols": ["OrderPayload"]
+    "symbols": ["OrderPayload"],
+    "asserts": [
+      {"name": "API_VERSION", "mode": "equal",
+       "sources": [{"file": "backend/api/schema.py", "pattern": "API_VERSION\\s*=\\s*(\\d+)"},
+                   {"file": "frontend/src/types/api.ts", "pattern": "API_VERSION\\s*=\\s*(\\d+)"}]},
+      {"name": "wire keys", "mode": "same_set",
+       "sources": [{"file": "backend/api/schema.py", "pattern": "\"(\\w+)\":"},
+                   {"file": "frontend/src/types/api.ts", "pattern": "^\\s+(\\w+)\\??:"}]}
+    ]
   },
   "couplings": []
 }

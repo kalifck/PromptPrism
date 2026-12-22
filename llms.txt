@@ -12,7 +12,7 @@
 ## Install
 - Antigravity v2 Workspace Kit (cross-platform Python 3.10+):
   `python prism_init.py --target /path/to/workspace [--install-global-rule] [--dry-run] [--force-scripts]`
-- Multi-harness zero-clone remote installers (Antigravity plugin, Claude Code, OpenCode / T3 Code, Cursor):
+- Multi-harness zero-clone remote installers (Antigravity, Claude Code, OpenCode, Cursor / Codex — usable standalone or inside multi-provider hosts like T3 Code):
   - macOS / Linux / WSL: `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna`
   - Windows PowerShell: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -All -InitDna`
 

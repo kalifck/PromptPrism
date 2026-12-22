@@ -14,5 +14,5 @@ Before writing code on any **3+ file, cross-layer, visual, or ambiguous task** (
    - (b) Fallback-priority clobbering (generic defaults overriding live state)
    - (c) Cross-layer API/schema key & index drift
    - (d) Test fixture side-effects, line-ending mismatches, and shell-quoting traps
-4. **Lock a Compact `<PRISM_DIRECTIVE>` (`<= 600` tokens):** List disjoint file scopes, exact wire contracts, 1 concrete visual assertion (for UI/visual work), and exact PASS/FAIL verification commands before editing a single file.
+4. **Lock a Compact `<PRISM_DIRECTIVE>` (`<= 600` tokens):** List disjoint file scopes, exact wire contracts, 1 concrete visual assertion (for UI/visual work), and exact PASS/FAIL verification commands before editing a single file. After deterministic CLI tests pass in interactive sessions, hand live UI checks to the human via a 3-bullet smoke checklist instead of running headless browser QA unless requested.
 5. **No Rule Snowballing:** Keep `.agents/founder_dna.md` strictly curated (`<= 15` lines); never auto-append one-off preferences.

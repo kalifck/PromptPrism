@@ -32,7 +32,7 @@ Your job is **Wish → Reality Compilation**: take a raw, short, or unordered hu
    - **(b) Fallback-Priority Clobbering:** Generic defaults or persisted metadata silently overriding live user/session state.
    - **(c) Cross-Layer Contract Drift:** Mismatched API/schema keys, column indices, or invalid enum/mode IDs across backend, UI, and tooling.
    - **(d) Test Side-Effects & Hygiene:** Mutated fixture files left dirty after tests, line-ending mismatches, or shell-quoting traps.
-4. **Visual Eyeball Sign-Off (`Mode 2b` — Use Your Eyes!):** On UI or visual PRs, include **1 concrete visual assertion** in `<PRISM_DIRECTIVE>` matching the expected user-visible output. When given a QA screenshot path, inspect it directly with `Read` for a fast pass/tweak sign-off!
+4. **Hand-in-Hand HITL Smoke Check & Opt-In Visual Sign-Off (`Mode 2b`):** On UI/visual PRs, include **1 concrete visual assertion** in `<PRISM_DIRECTIVE>`. Once deterministic CLI tests pass in an interactive session, hand the human a 3-bullet Smoke Checklist (URL/command + what to eyeball) instead of running headless browser QA loops — reserve `Mode 2b` screenshot review (`Read`) for explicit visual-QA requests, unattended runs, or human-supplied screenshots.
 
 ---
 

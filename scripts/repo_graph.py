@@ -14,12 +14,17 @@ Features:
   * `--lock-check <files_A...> -- <files_B...>`: detects direct overlaps, cross-edges, and
     shared 1-hop dependency/fixture chokepoints with `WRITE: W1 | READ-ONLY: W2` locks.
   * `--write-map`: writes `.agents/rules/module-map.md` (`trigger: model_decision`, < 12,000 bytes).
+  * `--verify-couplings`: executes optional couplings.json `asserts` (no AST build; `file:line: [COUPLING]`).
+  * `--outline <file>`: read-only signature outline of a > 400-line neighbor file.
+- Gated ADRs: `docs/adr/*.md` (<= 15 lines, else ignored silently) with `status: active` and a
+  `touches` glob matching an `--impact` target add <= 2 `ADR:` lines. Never loaded globally.
 """
 
 from __future__ import annotations
 
 import ast
 from collections import defaultdict
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -36,6 +41,11 @@ MAX_IMPACT_LINES = 34
 MAX_MAP_BYTES = 11_800  # Strictly < 12,000 bytes (platform hard ceiling: 24,000)
 MAX_SOURCE_FILE_BYTES = 512 * 1024  # 512 KB hard cap against giant data blobs
 SLICE_CAP_BYTES = 12_000  # ~3,000 tokens: realistic 150-250 line view_file slice
+ADR_MAX_LINES = 15  # longer ADR files are ignored (no output) to keep the gate cheap
+ADR_MAX_SHOWN = 2
+OUTLINE_MIN_LINES = 400
+OUTLINE_MAX_ENTRIES = 120
+MAX_COUPLING_ERRORS = 10
 
 SKIP_DIRS = frozenset(
     {
@@ -628,6 +638,7 @@ class RepoGraph:
                     ),
                     "bidirectional": bool(item.get("bidirectional", True)),
                     "symbols": [str(s) for s in item.get("symbols", [])],
+                    "asserts": list(item.get("asserts") or []),
                 }
             )
 
@@ -902,10 +913,13 @@ class RepoGraph:
                 note = f" | {c['contract']}" if c["contract"] else ""
                 lines.append(f"  - {c['source']} {arrow} {c['target']} [{c['kind']}]{note}")
 
-        if len(lines) > MAX_IMPACT_LINES:
-            kept = lines[: MAX_IMPACT_LINES - 1]
+        adr_lines = _active_adr_lines(self.root, matched_files)
+        cap = MAX_IMPACT_LINES - len(adr_lines)
+        if len(lines) > cap:
+            kept = lines[: cap - 1]
             kept.append(f"... ({len(lines) - len(kept)} lines truncated; cap < 35)")
             lines = kept
+        lines.extend(adr_lines)
         return "\n".join(lines)
 
     def _one_hop_neighbors(self, file_set: set[str]) -> tuple[set[str], set[str]]:
@@ -1143,6 +1157,220 @@ class RepoGraph:
         return out_path
 
 
+def _glob_match(rel: str, pattern: str) -> bool:
+    """fnmatch on POSIX relpaths; `**/` also matches zero directories."""
+    return fnmatchcase(rel, pattern) or fnmatchcase(rel, pattern.replace("**/", ""))
+
+
+def _active_adr_lines(root: Path, files: list[str]) -> list[str]:
+    """Return <= 2 `ADR:` lines for active docs/adr/*.md whose `touches` glob matches `files`."""
+    adr_dir = root / "docs" / "adr"
+    if not files or not adr_dir.is_dir():
+        return []
+    out: list[str] = []
+    for p in sorted(adr_dir.glob("*.md")):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not lines or len(lines) > ADR_MAX_LINES or lines[0].strip() != "---":
+            continue
+        meta: dict[str, str] = {}
+        touches: list[str] = []
+        key = ""
+        for ln in lines[1:]:
+            s = ln.strip()
+            if s == "---":
+                break
+            if s.startswith("- ") and key == "touches":
+                touches.append(s[2:].strip().strip("'\""))
+                continue
+            k, sep, v = s.partition(":")
+            if not sep:
+                continue
+            key, v = k.strip().lower(), v.strip()
+            if key == "touches" and v.startswith("["):
+                touches += [t.strip().strip("'\"") for t in v.strip("[]").split(",") if t.strip()]
+            else:
+                meta[key] = v.strip("'\"")
+        if meta.get("status", "").lower() != "active":
+            continue
+        if any(_glob_match(f, g) for f in files for g in touches if g):
+            out.append(f"ADR: docs/adr/{p.name} — {meta.get('title') or p.stem} (active)")
+            if len(out) >= ADR_MAX_SHOWN:
+                break
+    return out
+
+
+def verify_couplings(root: Path) -> tuple[str, int]:
+    """Execute couplings.json `asserts` reading only referenced files. Returns (output, exit_code)."""
+    t0 = time.perf_counter()
+    cpath = root / ".agents" / "couplings.json"
+    try:
+        raw = json.loads(cpath.read_text(encoding="utf-8")) if cpath.is_file() else {}
+    except Exception as exc:
+        return f".agents/couplings.json:0: [COUPLING] parse error: {exc}\n1 errors (0 asserts checked)", 1
+    items = (raw.get("couplings") or raw.get("edges") or []) if isinstance(raw, dict) else raw
+    asserts = [
+        a
+        for it in (items if isinstance(items, list) else [])
+        if isinstance(it, dict)
+        for a in (it.get("asserts") or [])
+        if isinstance(a, dict)
+    ]
+    texts: dict[str, str | None] = {}
+    errors: list[str] = []
+
+    for a in asserts:
+        name = str(a.get("name") or "assert")
+        mode = str(a.get("mode") or "equal")
+        results: list[tuple[str, list[tuple[str, int]]]] = []  # (file, [(value, line), ...])
+        for src in a.get("sources") or []:
+            f = _norm_rel(str(src.get("file", "")), root) if isinstance(src, dict) else "?"
+            pat = str(src.get("pattern", "")) if isinstance(src, dict) else ""
+            if f not in texts:
+                try:
+                    texts[f] = (root / f).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    texts[f] = None
+            text = texts[f]
+            try:
+                rx = re.compile(pat, re.MULTILINE)
+            except re.error as exc:
+                errors.append(f"{f}:0: [COUPLING] {name}: invalid regex /{pat}/ ({exc})")
+                break
+            if text is None:
+                errors.append(f"{f}:0: [COUPLING] {name}: missing file")
+                break
+            found = [
+                (((m.group(1) if rx.groups else m.group(0)) or "").strip(), text.count("\n", 0, m.start()) + 1)
+                for m in rx.finditer(text)
+            ]
+            if not found:
+                errors.append(f"{f}:0: [COUPLING] {name}: no match for /{pat}/")
+                break
+            results.append((f, found if mode == "same_set" else found[:1]))
+        else:
+            if mode not in ("equal", "same_set"):
+                errors.append(f".agents/couplings.json:0: [COUPLING] {name}: unknown mode {mode!r}")
+                continue
+            if not results:
+                continue
+            fa, ma = results[0]
+            set_a = {v for v, _ in ma}
+            for fb, mb in results[1:]:
+                set_b = {v for v, _ in mb}
+                if set_a == set_b:
+                    continue
+                if mode == "equal":
+                    va, vb, line = ma[0][0], mb[0][0], mb[0][1]
+                else:
+                    va = "+{" + ",".join(sorted(set_a - set_b)) + "}"
+                    vb = "+{" + ",".join(sorted(set_b - set_a)) + "}"
+                    line = next((ln for v, ln in mb if v not in set_a), mb[0][1])
+                errors.append(f"{fb}:{line}: [COUPLING] {name}: {fa}={va} != {fb}={vb}")
+
+    ms = int(round((time.perf_counter() - t0) * 1000))
+    if errors:
+        shown = errors[:MAX_COUPLING_ERRORS]
+        shown.append(f"{len(errors)} errors ({len(asserts)} asserts checked)")
+        return "\n".join(shown), 1
+    if not asserts:
+        return f"PASS [couplings | 0 asserts (passive only) | {ms}ms]", 0
+    return f"PASS [couplings | {len(asserts)} asserts | {ms}ms]", 0
+
+
+_BRACE_STRIP = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`|//.*$')
+_BRACE_DECL = re.compile(
+    r"^(?:export\s+|default\s+|pub(?:\([\w:]+\))?\s+|public\s+|private\s+|protected\s+|static\s+|"
+    r"async\s+|abstract\s+|final\s+|unsafe\s+)*"
+    r"(?:function\b|class\b|interface\b|type\b|enum\b|struct\b|impl\b|trait\b|fn\b|func\b|"
+    r"const\b|let\b|var\b|namespace\b|mod\b|module\.exports\b)"
+)
+_CONTROL = re.compile(r"^(?:\}\s*)?(?:if|else|for|while|switch|try|catch|finally|do|return|case)\b")
+
+
+def _outline_python(source: str) -> list[str]:
+    tree = ast.parse(source)
+    out: list[str] = []
+
+    def doc(node: ast.AST) -> str:
+        d = (ast.get_docstring(node) or "").strip()  # type: ignore[arg-type]
+        first = d.splitlines()[0] if d else ""
+        return f"  # {first[:57] + '...' if len(first) > 60 else first}" if first else ""
+
+    def walk(body: list[ast.stmt], depth: int) -> None:
+        pad = "  " * depth
+        for node in body:
+            if depth == 0 and isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [t.id for t in targets if isinstance(t, ast.Name) and t.id.isupper()]
+                if names:
+                    val = ast.unparse(node.value) if node.value is not None else ""
+                    out.append(f"L{node.lineno} {', '.join(names)} = {val if len(val) <= 40 else '...'}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kw = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
+                out.append(f"{pad}L{node.lineno} {kw} {node.name}({_format_args(node.args)}){ret}{doc(node)}")
+            elif isinstance(node, ast.ClassDef):
+                bases = ", ".join(ast.unparse(b) for b in node.bases)
+                out.append(f"{pad}L{node.lineno} class {node.name}{f'({bases})' if bases else ''}{doc(node)}")
+                walk(node.body, depth + 1)
+
+    walk(tree.body, 0)
+    return out
+
+
+def _outline_braces(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    depth = 0
+    for i, line in enumerate(lines, start=1):
+        code = _BRACE_STRIP.sub("", line).strip()
+        if depth <= 1 and code and code not in ("{", "}") and not code.startswith(("/*", "*", "#")):
+            opens = "{" in code
+            if (opens and not _CONTROL.match(code)) or (depth == 0 and _BRACE_DECL.match(code)):
+                text = line.strip()
+                if opens and "{" in text:
+                    text = text[: text.index("{") + 1]
+                out.append(f"L{i} {'  ' * depth}{text[:110]}")
+        depth = max(0, depth + code.count("{") - code.count("}"))
+    return out
+
+
+def render_outline(root: Path, file_arg: str) -> tuple[str, int]:
+    """Read-only signature outline for a > 400-line neighbor file. Returns (output, exit_code)."""
+    rel = _norm_rel(file_arg, root)
+    path = Path(rel) if Path(rel).is_absolute() else root / rel
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"OUTLINE ERROR: cannot read {rel} ({exc.strerror or exc})", 2
+    lines = source.splitlines()
+    n = len(lines)
+    if n <= OUTLINE_MIN_LINES:
+        return f"OUTLINE SKIPPED: {rel} has {n} lines (<= {OUTLINE_MIN_LINES}) — view_file it directly.", 0
+    entries: list[str] = []
+    if rel.endswith((".py", ".pyi")):
+        try:
+            entries = _outline_python(source)
+        except (SyntaxError, ValueError):
+            entries = [
+                f"L{i} {ln.rstrip()[:110]}"
+                for i, ln in enumerate(lines, start=1)
+                if RE_CLASS.match(ln) or RE_DEF.match(ln)
+            ]
+    else:
+        entries = _outline_braces(lines)
+    if len(entries) > OUTLINE_MAX_ENTRIES:
+        extra = len(entries) - OUTLINE_MAX_ENTRIES
+        entries = entries[:OUTLINE_MAX_ENTRIES] + [f"... (+{extra} entries truncated; view_file a range)"]
+    header = (
+        f"# OUTLINE {rel} ({n} lines) — READ-ONLY neighbor scouting. Do NOT --outline a file you "
+        "will edit; view_file its exact range instead (avoids double-read)."
+    )
+    return "\n".join([header, *entries]), 0
+
+
 def _parse_cli(argv: list[str]) -> dict[str, Any]:
     """Parse CLI arguments including `--lock-check <A...> -- <B...>` reliably."""
     opts: dict[str, Any] = {
@@ -1151,6 +1379,8 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         "impact": None,
         "lock_check": None,
         "write_map": False,
+        "verify_couplings": False,
+        "outline": None,
         "help": False,
     }
     i = 0
@@ -1172,6 +1402,16 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         if tok == "--write-map":
             opts["write_map"] = True
             i += 1
+            continue
+        if tok == "--verify-couplings":
+            opts["verify_couplings"] = True
+            i += 1
+            continue
+        if tok == "--outline":
+            if i + 1 >= len(argv):
+                raise ValueError("--outline requires a file path")
+            opts["outline"] = argv[i + 1]
+            i += 2
             continue
         if tok == "--impact":
             if i + 1 >= len(argv):
@@ -1213,6 +1453,8 @@ def _usage() -> str:
         "  python scripts/repo_graph.py [--root <dir>] --impact <symbol_or_file>\n"
         "  python scripts/repo_graph.py [--root <dir>] --lock-check <W1_files...> -- <W2_files...>\n"
         "  python scripts/repo_graph.py [--root <dir>] --write-map\n"
+        "  python scripts/repo_graph.py [--root <dir>] --verify-couplings   # run couplings.json asserts\n"
+        "  python scripts/repo_graph.py [--root <dir>] --outline <file>     # read-only outline (> 400 lines)\n"
     )
 
 
@@ -1236,9 +1478,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}\n{_usage()}", file=sys.stderr)
         return 2
 
-    if opts["help"] or not (opts["impact"] or opts["lock_check"] or opts["write_map"]):
+    aux = opts["verify_couplings"] or opts["outline"]
+    if opts["help"] or not (opts["impact"] or opts["lock_check"] or opts["write_map"] or aux):
         print(_usage().rstrip())
         return 0 if opts["help"] else 2
+
+    # Aux modes never build the AST graph and are not logged as tool="repo_graph".
+    aux_rc = 0
+    aux_root = Path(opts["root"]).resolve()
+    aux_results: list[tuple[str, int]] = []
+    if opts["outline"]:
+        aux_results.append(render_outline(aux_root, opts["outline"]))
+    if opts["verify_couplings"]:
+        aux_results.append(verify_couplings(aux_root))
+    for out, code in aux_results:
+        print(out)
+        aux_rc = max(aux_rc, code)
+    if not (opts["impact"] or opts["lock_check"] or opts["write_map"]):
+        return aux_rc
 
     t0 = time.monotonic()
     graph = RepoGraph(root=opts["root"], use_cache=not opts["no_cache"])
@@ -1299,7 +1556,7 @@ def main(argv: list[str] | None = None) -> int:
             neighborhood_bytes=0,
             meta_json={"slice_cap_bytes": SLICE_CAP_BYTES, "credited_files": []},
         )
-    return 0
+    return aux_rc
 
 
 if __name__ == "__main__":

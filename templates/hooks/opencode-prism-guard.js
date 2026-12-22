@@ -4,6 +4,7 @@
  * Installed into `.opencode/plugins/prism-guard.js` via `python prism_init.py --with-hooks`.
  * Intercepts bare test/lint/typecheck runners (`pytest`, `python -m pytest`, `npm test`,
  * `tsc`, `ruff`, `mypy`, `pyright`) before shell execution and redirects to `scripts/bb_test.py`.
+ * Also blocks un-ranged `read` of large (>32 KB) .gcode/.stl/.step files when scripts/bb_3d.py exists.
  */
 
 import fs from "node:fs";
@@ -25,6 +26,8 @@ const SHELL_TOOL_NAMES = new Set([
 ]);
 
 const BLOCKED_DIRECT_RUNNERS = new Set(["pytest", "ruff", "mypy", "pyright", "tsc"]);
+const LARGE_3D_SUFFIXES = new Set([".gcode", ".gco", ".stl", ".step", ".stp"]);
+const LARGE_3D_MIN_BYTES = 32768;
 const HELP_VERSION_FLAGS = new Set(["--version", "--help", "-h", "-V"]);
 
 const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir"]);
@@ -340,19 +343,46 @@ function hasBbTest(roots) {
   return false;
 }
 
+function isFile(candidate) {
+  try {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Un-ranged read of a large .gcode/.stl/.step artifact -> 1-line redirect message, else null.
+function detectLargeRead(args, roots) {
+  if (!args || typeof args !== "object") return null;
+  if (args.offset != null || args.limit != null) return null;
+  const raw = args.filePath ?? args.file_path ?? args.path;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const filePath = raw.trim();
+  if (!LARGE_3D_SUFFIXES.has(path.extname(filePath).toLowerCase())) return null;
+  const bases = roots.length > 0 ? roots : [process.cwd()];
+  if (!bases.some((root) => isFile(path.join(root, "scripts", "bb_3d.py")))) return null;
+  const candidates = path.isAbsolute(filePath)
+    ? [filePath]
+    : bases.map((root) => path.join(root, filePath));
+  for (const cand of candidates) {
+    if (!isFile(cand)) continue;
+    const size = fs.statSync(cand).size;
+    if (size <= LARGE_3D_MIN_BYTES) return null;
+    const shown = filePath.replaceAll("\\", "/");
+    return (
+      `Blocked full read of ${path.basename(filePath)} (${Math.floor(size / 1024)} KB): ` +
+      `use python scripts/bb_3d.py --summary ${shown} then --slice ... (or Read with offset/limit).`
+    );
+  }
+  return null;
+}
+
 export const PrismGuardPlugin = async (ctx = {}) => {
   return {
     "tool.execute.before": async (input, output) => {
       if (process.env.PRISM_BB_ACTIVE === "1") return;
 
       const toolName = input?.tool;
-      if (typeof toolName === "string" && toolName.trim()) {
-        if (!SHELL_TOOL_NAMES.has(toolName.trim().toLowerCase())) return;
-      }
-
-      const command = output?.args?.command ?? output?.args?.cmd;
-      if (typeof command !== "string" || !command.trim()) return;
-
       const roots = [];
       for (const candidate of [
         output?.args?.workdir,
@@ -366,6 +396,19 @@ export const PrismGuardPlugin = async (ctx = {}) => {
           roots.push(candidate.trim());
         }
       }
+
+      if (typeof toolName === "string" && toolName.trim().toLowerCase() === "read") {
+        const readBlock = detectLargeRead(output?.args, roots);
+        if (readBlock !== null) throw new Error(readBlock);
+        return;
+      }
+
+      if (typeof toolName === "string" && toolName.trim()) {
+        if (!SHELL_TOOL_NAMES.has(toolName.trim().toLowerCase())) return;
+      }
+
+      const command = output?.args?.command ?? output?.args?.cmd;
+      if (typeof command !== "string" || !command.trim()) return;
 
       if (!hasBbTest(roots)) return;
 
