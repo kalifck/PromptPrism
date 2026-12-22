@@ -84,11 +84,13 @@ if ($All -or $Claude) {
 
 if ($All -or $OpenCode) {
     Install-PrismFile "agents\opencode\prism.md" (Join-Path $DestRoot ".opencode\agents\prism.md")
+    Install-PrismFile "agents\opencode\scout-medic.md" (Join-Path $DestRoot ".opencode\agents\scout-medic.md")
 }
 
 if ($OpenCodeGlobal) {
-    $globalDst = Join-Path $HOME ".config\opencode\agents\prism.md"
-    Install-PrismFile "agents\opencode\prism.md" $globalDst
+    Install-PrismFile "agents\opencode\prism.md" (Join-Path $HOME ".config\opencode\agents\prism.md")
+    Install-PrismFile "agents\opencode\scout-medic.md" (Join-Path $HOME ".config\opencode\agents\scout-medic.md")
+    Install-PrismFile "agents\antigravity\skills\baton\SKILL.md" (Join-Path $HOME ".config\opencode\skills\baton\SKILL.md")
 }
 
 if ($Cursor) {

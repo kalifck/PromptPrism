@@ -93,10 +93,13 @@ fi
 
 if [[ "$DO_OPENCODE" -eq 1 ]]; then
   install_file "agents/opencode/prism.md" "${DEST_ROOT}/.opencode/agents/prism.md"
+  install_file "agents/opencode/scout-medic.md" "${DEST_ROOT}/.opencode/agents/scout-medic.md"
 fi
 
 if [[ "$DO_OPENCODE_GLOBAL" -eq 1 ]]; then
   install_file "agents/opencode/prism.md" "${HOME}/.config/opencode/agents/prism.md"
+  install_file "agents/opencode/scout-medic.md" "${HOME}/.config/opencode/agents/scout-medic.md"
+  install_file "agents/antigravity/skills/baton/SKILL.md" "${HOME}/.config/opencode/skills/baton/SKILL.md"
 fi
 
 if [[ "$DO_CURSOR" -eq 1 ]]; then

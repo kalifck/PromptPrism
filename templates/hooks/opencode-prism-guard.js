@@ -10,6 +10,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const SHELL_TOOLS = new Set([
   "bash",
@@ -47,7 +50,8 @@ function findGuardScript(roots) {
     const p = path.join(root, ".agents", "hooks", "prism_guard.py");
     if (isFile(p)) return p;
   }
-  return null;
+  const sibling = path.join(PLUGIN_DIR, "prism_guard.py");
+  return isFile(sibling) ? sibling : null;
 }
 
 function runGuard(guardScript, payload) {
