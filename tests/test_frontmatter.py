@@ -9,6 +9,27 @@ import re
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALID_RULE_TRIGGERS = frozenset({"always_on", "glob", "model_decision", "manual"})
 RULE_BYTE_LIMIT = 16_000
+FULL_AGENT_PROMPT_FILES = (
+    "agents/antigravity/agents/prompt-prism.md",
+    "agents/claude-code/prompt-prism.md",
+    "agents/opencode/prism.md",
+)
+ALL_PROMPT_FILES = (
+    *FULL_AGENT_PROMPT_FILES,
+    "agents/cursor-codex/prompt-prism.mdc",
+)
+VERBATIM_LENS_2 = (
+    '2. **Mandatory 2-Line `10× Leap & Anti-Shim Check`:** Before blessing an incremental compromise, '
+    'ask: *"Is there a cleaner data representation, precomputation, or architectural split that '
+    'eliminates the speed/quality trade-off?"* Never estimate or phase work in human calendar units '
+    '(*hours/days/weeks/sprints*) or propose intra-task throwaway "Phase 1 MVP" compatibility shims '
+    "when a deterministic CPU oracle exists and callers can be migrated in the same session. "
+    "**Carve-outs (NEVER flatten):** (i) Wave-0 contract+oracle locks on shared `--lock-check` "
+    "chokepoints before same-session `W1|W2` fan-out; (ii) permanent backwards-compatibility readers "
+    "for persisted schemas/configs or public APIs; (iii) ambiguous UX/product taste not locked in "
+    "`.agents/founder_dna.md`; (iv) `@HITL_OVERRIDE`, destructive/irreversible migrations, or missing "
+    "physical/external runtime ground truth."
+)
 
 
 def _parse_simple_frontmatter(path: Path) -> dict[str, str]:
@@ -37,19 +58,48 @@ def test_prompt_prism_v2_frontmatter_and_upgrades() -> None:
     assert fm["subagent"] == "true"
     assert fm["mainAgent"] == "false"
     assert fm["inheritMcp"] == "false"
+    assert fm["commandExecutionPolicy"] == "auto"
 
     text = p.read_text(encoding="utf-8")
     assert "Principal Founder" not in text
+    assert "PromptPrism v2.2" in text
     assert "Falsification Ratchet" in text
     assert ".blackbox/BATON.md" in text
     assert "@HITL_OVERRIDE" in text
     assert "repo_graph.py --impact" in text
     assert "repo_graph.py --lock-check" in text
+    assert "--outline" in text
+    assert "--verify-couplings" in text
+    assert "bb_3d.py --summary" in text
     assert "WRITE: W1 | READ-ONLY: W2" in text
     assert "PYTHONDONTWRITEBYTECODE=1" in text
     assert "git status --porcelain" in text
     assert "git diff --stat" in text
     assert "0. PRISM ACK: <verified file::symbol> | <exact 1-line bb_test.py PASS output>" in text
+
+
+def test_lens2_anti_calendar_anti_shim_and_carveouts_across_all_harnesses() -> None:
+    required_tokens = (
+        "10× Leap & Anti-Shim Check",
+        "human calendar units (*hours/days/weeks/sprints*)",
+        '"Phase 1 MVP" compatibility shims',
+        "deterministic CPU oracle",
+        "Carve-outs (NEVER flatten):",
+        "(i) Wave-0 contract+oracle locks on shared `--lock-check` chokepoints",
+        "(ii) permanent backwards-compatibility readers",
+        "(iii) ambiguous UX/product taste not locked in `.agents/founder_dna.md`",
+        "(iv) `@HITL_OVERRIDE`, destructive/irreversible migrations, or missing physical/external runtime ground truth.",
+    )
+    for rel in ALL_PROMPT_FILES:
+        path = REPO_ROOT / rel
+        _parse_simple_frontmatter(path)
+        text = path.read_text(encoding="utf-8")
+        for token in required_tokens:
+            assert token in text, f"{rel} missing Lens #2 requirement: {token}"
+
+    for rel in FULL_AGENT_PROMPT_FILES:
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert VERBATIM_LENS_2 in text, f"{rel} missing verbatim Lens #2 block"
 
 
 def test_scout_medic_frontmatter() -> None:
@@ -110,7 +160,7 @@ def test_json_templates_and_manifest_valid() -> None:
 def test_agent_prompts_do_not_reference_prism_gain() -> None:
     """Keep active agent prompts free of human analytics references (zero token overhead)."""
     for rel in (
-        "agents/antigravity/agents/prompt-prism.md",
+        *ALL_PROMPT_FILES,
         "templates/AGENTS.template.md",
         "templates/rules/context-hygiene.md",
     ):

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "couplings": [
+    {
+      "source": "scripts/bb_test.py",
+      "target": "scripts/prism_gain.py",
+      "kind": "enum_contract",
+      "contract": "VALID_KINDS verification kind literals",
+      "bidirectional": true,
+      "symbols": ["VALID_KINDS"],
+      "asserts": [
+        {
+          "name": "VALID_KINDS",
+          "mode": "same_set",
+          "sources": [
+            {
+              "file": "scripts/bb_test.py",
+              "pattern": "^VALID_KINDS\\s*=\\s*\\(([^)]+)\\)"
+            },
+            {
+              "file": "scripts/prism_gain.py",
+              "pattern": "^VALID_KINDS\\s*=\\s*\\(([^)]+)\\)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": "scripts/prism_gain.py",
+      "target": "plugins/prism-telemetry-ui/server.py",
+      "kind": "json_cli",
+      "contract": "prism_gain.py --json / --markdown telemetry payload keys",
+      "bidirectional": true
+    },
+    {
+      "source": "plugins/prism-telemetry-ui/server.py",
+      "target": "plugins/prism-telemetry-ui/ui_src/app.js",
+      "kind": "mcp_structured_content",
+      "contract": "structuredContent.metrics keys rendered in telemetry UI",
+      "bidirectional": true
+    },
+    {
+      "source": "plugins/prism-telemetry-ui/ui_src/app.js",
+      "target": "plugins/prism-telemetry-ui/ui/dashboard.html",
+      "kind": "esbuild_bundle",
+      "contract": "build.mjs single-file CSP bundle",
+      "bidirectional": false
+    }
+  ]
+}

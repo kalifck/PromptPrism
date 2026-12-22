@@ -470,3 +470,132 @@ def test_graduate_adr_creates_gated_adr_surfaced_by_impact(tmp_path: Path) -> No
     # Auto-increments sequence number to 0002
     p2 = _run_graph(repo, "--graduate-adr", "Second scar", "--touches", "services/*")
     assert p2.returncode == 0 and "CREATED docs/adr/0002-second-scar.md" in p2.stdout
+
+
+def test_flat_dir_sibling_and_sys_path_unique_stem_without_false_collisions(tmp_path: Path) -> None:
+    # Flat scripts/ dir (no __init__.py): scripts/a.py imports scripts/b.py directly
+    _write(tmp_path / "scripts" / "b.py", "def helper() -> int:\n    return 7\n")
+    _write(
+        tmp_path / "scripts" / "a.py",
+        "import math\nimport b\n\ndef run() -> int:\n    return int(math.fabs(b.helper()))\n",
+    )
+    # Package dir WITH __init__.py: bare `import pkg_peer` in Python 3 must NOT create a sibling edge
+    _write(tmp_path / "pkg" / "__init__.py", "")
+    _write(tmp_path / "pkg" / "pkg_peer.py", "X = 1\n")
+    _write(tmp_path / "pkg" / "pkg_mod.py", "import pkg_peer\n")
+    # Non-root module with stdlib stem `math` + duplicate `utils.py` stems -> 0 false edges
+    _write(tmp_path / "vendor_like" / "math.py", "PI = 3.14\n")
+    _write(tmp_path / "alpha" / "utils.py", "U = 1\n")
+    _write(tmp_path / "beta" / "utils.py", "U = 2\n")
+    # Test file modifying sys.path and importing unique stem `a` + stdlib `math` + duplicate `utils`
+    _write(
+        tmp_path / "tests" / "test_a.py",
+        "import math\nimport sys\nsys.path.insert(0, 'scripts')\nimport a\nimport utils\n\n"
+        "def test_run() -> None:\n    assert a.run() == 7\n",
+    )
+
+    imp_b = _run_graph(tmp_path, "--impact", "scripts/b.py")
+    assert imp_b.returncode == 0, imp_b.stderr
+    assert "scripts/a.py" in imp_b.stdout
+    # 2-hop test oracle: scripts/b.py <- scripts/a.py <- tests/test_a.py
+    assert "1 2-hop test oracle(s)" in imp_b.stdout
+
+    imp_a = _run_graph(tmp_path, "--impact", "scripts/a.py")
+    assert imp_a.returncode == 0, imp_a.stderr
+    assert "tests/test_a.py" in imp_a.stdout
+
+    # 0 false edges for stdlib `math`, duplicate `utils.py`, or bare import inside __init__.py package
+    for non_caller_target in ("vendor_like/math.py", "alpha/utils.py", "beta/utils.py", "pkg/pkg_peer.py"):
+        out = _run_graph(tmp_path, "--impact", non_caller_target).stdout
+        assert "1-Hop AST Consumers (0 files):" in out, f"Unexpected false edge on {non_caller_target}:\n{out}"
+
+    cache = json.loads((tmp_path / ".blackbox" / "graph_cache.json").read_text(encoding="utf-8"))
+    assert cache["version"] == 3
+    assert cache["files"]["tests/test_a.py"]["touches_sys_path"] is True
+    assert cache["files"]["scripts/a.py"]["touches_sys_path"] is False
+
+
+def test_topology_footer_line_cap_with_adrs_and_envelopes(tmp_path: Path) -> None:
+    # Target with > 25 public signatures, > 25 non-collapsed callers, couplings, and 2 active ADRs
+    funcs = "\n".join(f"def fn_{i:02d}(x: int) -> int:\n    return x + {i}\n" for i in range(30))
+    _write(tmp_path / "core" / "__init__.py", "")
+    _write(tmp_path / "core" / "hub.py", funcs)
+    for i in range(28):
+        _write(tmp_path / f"mod_{i:02d}" / "caller.py", f"from core.hub import fn_{i:02d}\n")
+    _write(tmp_path / "tests" / "test_caller0.py", "from mod_00 import caller\n\ndef test_c():\n    assert caller\n")
+    _write(
+        tmp_path / ".agents" / "couplings.json",
+        json.dumps(
+            {
+                "version": 1,
+                "couplings": [
+                    {"source": "core/hub.py", "target": "ui/client.ts", "kind": "rpc", "contract": "v1"},
+                ],
+            }
+        ),
+    )
+    _adr(tmp_path, "0001-hub.md", "active", "touches: [core/*.py]", "Hub contract")
+    _adr(tmp_path, "0002-hub2.md", "active", "touches: [core/hub.py]", "Hub invariant")
+    _adr(tmp_path, "0003-hub3.md", "active", "touches: [core/**]", "Capped third")
+
+    proc = _run_graph(tmp_path, "--impact", "core/hub.py")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.strip().splitlines()
+    assert len(lines) <= 34
+    topo_lines = [ln for ln in lines if ln.startswith("Topology:")]
+    assert len(topo_lines) == 1
+    assert "ADR" not in topo_lines[0]
+    assert (
+        topo_lines[0]
+        == "Topology: 1 target(s), 28 caller(s) (chokepoint), 1 2-hop test oracle(s) -> DIRECT_IF_INTERNAL | TASK0_THEN_FANOUT_IF_SIGNATURE_CHANGES"
+    )
+    assert lines[-3] == topo_lines[0]
+    assert [ln for ln in lines if "ADR" in ln] == [
+        "ADR: docs/adr/0001-hub.md \u2014 Hub contract (active)",
+        "ADR: docs/adr/0002-hub2.md \u2014 Hub invariant (active)",
+    ]
+
+    # Envelope 1: 0 test oracles -> WAVE0_ADD_ORACLE_THEN_EDIT
+    _write(tmp_path / "scripts" / "untested.py", "def main() -> int:\n    return 0\n")
+    out_untested = _run_graph(tmp_path, "--impact", "scripts/untested.py").stdout
+    assert "Topology: 1 target(s), 0 caller(s), 0 2-hop test oracle(s) -> WAVE0_ADD_ORACLE_THEN_EDIT" in out_untested
+
+    # Envelope 2: subprocess-tested CLI script (0 AST callers, stem-matched test_<stem>.py) -> DIRECT_SURGERY
+    _write(tmp_path / "scripts" / "solo_cli.py", "def main() -> int:\n    return 0\n")
+    _write(tmp_path / "tests" / "test_solo_cli.py", "import subprocess\n\ndef test_cli():\n    assert subprocess\n")
+    out_solo = _run_graph(tmp_path, "--impact", "scripts/solo_cli.py").stdout
+    assert "Topology: 1 target(s), 0 caller(s), 1 2-hop test oracle(s) -> DIRECT_SURGERY" in out_solo
+
+
+def test_three_way_lock_check_clean_and_shared_chokepoints(tmp_path: Path) -> None:
+    _write(tmp_path / "core" / "__init__.py", "")
+    _write(tmp_path / "core" / "shared.py", "def common() -> int:\n    return 1\n")
+    _write(tmp_path / "core" / "pair_only.py", "def pair() -> int:\n    return 2\n")
+    _write(tmp_path / "w1" / "mod1.py", "from core.shared import common\n")
+    _write(tmp_path / "w2" / "mod2.py", "from core.shared import common\nfrom core.pair_only import pair\n")
+    _write(tmp_path / "w3" / "mod3.py", "from core.shared import common\nfrom core.pair_only import pair\n")
+    _write(tmp_path / "solo" / "s1.py", "X = 1\n")
+    _write(tmp_path / "solo" / "s2.py", "X = 2\n")
+    _write(tmp_path / "solo" / "s3.py", "X = 3\n")
+
+    # 3-way CLEAN
+    clean = _run_graph(
+        tmp_path, "--lock-check", "solo/s1.py", "--", "solo/s2.py", "--", "solo/s3.py"
+    )
+    assert clean.returncode == 0, clean.stderr
+    assert clean.stdout.strip().splitlines() == [
+        "LOCK-CHECK: CLEAN (disjoint scopes, 0 shared 1-hop chokepoints)",
+        "  W1 (1): solo/s1.py",
+        "  W2 (1): solo/s2.py",
+        "  W3 (1): solo/s3.py",
+    ]
+
+    # 3-way CHOKEPOINTS DETECTED: core/shared.py shared by W1,W2,W3; core/pair_only.py shared by W2,W3
+    choke = _run_graph(
+        tmp_path, "--lock-check", "w1/mod1.py", "--", "w2/mod2.py", "--", "w3/mod3.py"
+    )
+    assert choke.returncode == 0, choke.stderr
+    assert "LOCK-CHECK: CHOKEPOINTS DETECTED" in choke.stdout
+    assert "  - core/shared.py  => Lock: WRITE: W1 | READ-ONLY: W2, W3" in choke.stdout
+    assert "  - core/pair_only.py  => Lock: WRITE: W2 | READ-ONLY: W3" in choke.stdout
+

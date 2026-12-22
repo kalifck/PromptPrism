@@ -985,7 +985,8 @@ def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[l
             frontier = nxt
 
         # Also catch tests referencing non-imported scripts/templates/assets by filename or stem.
-        if not found_for_ch and all_tests:
+        is_flat_py = ch.endswith(".py") and not (root / Path(ch).parent / "__init__.py").is_file()
+        if (not found_for_ch or is_flat_py) and all_tests:
             if test_texts is None:
                 test_texts = {}
                 for tf in all_tests:

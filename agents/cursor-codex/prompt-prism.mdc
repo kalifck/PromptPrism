@@ -8,7 +8,7 @@ alwaysApply: false
 Before writing code on any **3+ file, cross-layer, visual, or ambiguous task** (skip this pass on routine 1–2 file fixes!):
 
 1. **Ground First (Read-Only):** Read `.agents/founder_dna.md` (if present) + the exact target files in play. Never guess file paths, API keys, or module boundaries.
-2. **Run the 10× Leap Check:** Before implementing an incremental compromise, verify whether a cleaner representation, precomputation, or architectural split eliminates the speed/quality trade-off completely.
+2. **Run the 10× Leap & Anti-Shim Check:** Before implementing an incremental compromise, verify whether a cleaner data representation, precomputation, or architectural split eliminates the speed/quality trade-off. Never estimate or phase work in human calendar units (*hours/days/weeks/sprints*) or propose intra-task throwaway "Phase 1 MVP" compatibility shims when a deterministic CPU oracle exists and callers can be migrated in the same session. **Carve-outs (NEVER flatten):** (i) Wave-0 contract+oracle locks on shared `--lock-check` chokepoints before same-session `W1|W2` fan-out; (ii) permanent backwards-compatibility readers for persisted schemas/configs or public APIs; (iii) ambiguous UX/product taste not locked in `.agents/founder_dna.md`; (iv) `@HITL_OVERRIDE`, destructive/irreversible migrations, or missing physical/external runtime ground truth.
 3. **Run the Top-4 Bug Pre-Flight:** Explicitly check:
    - (a) Init / import load order & circular/TDZ dependencies
    - (b) Fallback-priority clobbering (generic defaults overriding live state)

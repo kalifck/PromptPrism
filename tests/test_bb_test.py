@@ -755,3 +755,62 @@ def test_changed_blast_radius_selects_only_impacted_tests(tmp_path: Path) -> Non
     hit_aw = _run_bb(tmp_path, "--changed")
     assert hit_aw.returncode == 0, hit_aw.stdout + hit_aw.stderr
     assert "2 passed" in hit_aw.stdout, hit_aw.stdout
+
+
+def test_changed_flat_scripts_selects_both_sys_path_importer_and_subprocess_test(tmp_path: Path) -> None:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "tests").mkdir()
+    # Flat scripts/ directory (NO __init__.py): tool_a imports sibling tool_b
+    (tmp_path / "scripts" / "tool_b.py").write_text(
+        "import sys\n\ndef val() -> int:\n    return 42\n\nif __name__ == '__main__':\n    print(val())\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "scripts" / "tool_a.py").write_text(
+        "import tool_b\n\ndef double() -> int:\n    return tool_b.val() * 2\n",
+        encoding="utf-8",
+    )
+    # test_tool_a imports tool_a via sys.path (2-hop AST consumer of tool_b)
+    (tmp_path / "tests" / "test_tool_a.py").write_text(
+        "from pathlib import Path\nimport sys\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))\n"
+        "import tool_a\n\ndef test_double() -> None:\n    assert tool_a.double() == 84\n",
+        encoding="utf-8",
+    )
+    # test_tool_b invokes scripts/tool_b.py via subprocess.run (NO Python import!)
+    (tmp_path / "tests" / "test_tool_b.py").write_text(
+        "from pathlib import Path\nimport subprocess\nimport sys\n\n"
+        "def test_cli() -> None:\n"
+        "    script = Path(__file__).resolve().parent.parent / 'scripts' / 'tool_b.py'\n"
+        "    p = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True)\n"
+        "    assert p.stdout.strip() == '42'\n",
+        encoding="utf-8",
+    )
+    # Unrelated test must NOT be selected
+    (tmp_path / "tests" / "test_unrelated.py").write_text(
+        "def test_other() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    git = ["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.autocrlf=false"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run(git + args, cwd=tmp_path, check=True, capture_output=True)
+
+    # Dirty scripts/tool_b.py -> MUST select BOTH test_tool_a.py AND test_tool_b.py (2 passed, not 1 or 3)
+    (tmp_path / "scripts" / "tool_b.py").write_text(
+        "import sys\n\ndef val() -> int:\n    return 42  # touched\n\nif __name__ == '__main__':\n    print(val())\n",
+        encoding="utf-8",
+    )
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import bb_test  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+    changed, selected = bb_test._select_changed_tests(tmp_path)
+    assert changed == ["scripts/tool_b.py"]
+    assert selected == ["tests/test_tool_a.py", "tests/test_tool_b.py"]
+
+    proc = _run_bb(tmp_path, "--changed")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "2 passed" in proc.stdout, proc.stdout
+

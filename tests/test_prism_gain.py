@@ -778,3 +778,157 @@ def test_multi_kind_breakdown_and_diff_guardrail_exclusion(tmp_path: Path) -> No
     # Markdown table rows remain strictly 3 columns (4 pipes each)
     for row in [ln for ln in md.splitlines() if ln.startswith("| **")]:
         assert row.count("|") == 4, f"Broken Markdown table row: {row}"
+
+
+def test_full_suite_and_space_joined_changed_pass_close_open_episodes(tmp_path: Path) -> None:
+    db_path = tmp_path / ".blackbox" / "prism_metrics.db"
+    t0 = 1_700_000_000.0
+
+    # Bug 1a regression (live id 60 -> 61 pattern): full-suite FAIL + narrowed FAIL -> full-suite PASS
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="pytest (all)", raw_bytes=1600, emitted_bytes=200,
+        exit_code=1, elapsed_ms=1200, first_fail_id="tests/test_bb_test.py::test_slice", kind="test", ts=t0,
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_bb_test.py", raw_bytes=900, emitted_bytes=180,
+        exit_code=1, elapsed_ms=400, first_fail_id="tests/test_bb_test.py::test_slice", kind="test", ts=t0 + 25,
+    )
+    # Concurrent open lint episode must NOT be closed by pytest (all) PASS
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="ruff check .", raw_bytes=600, emitted_bytes=80,
+        exit_code=1, elapsed_ms=100, first_fail_id="scripts/a.py:4", kind="lint", ts=t0 + 30,
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="pytest (all)", raw_bytes=960, emitted_bytes=26,
+        exit_code=0, elapsed_ms=1500, kind="test", ts=t0 + 55,
+    )
+
+    # Bug 1b regression: space-joined --changed FAIL closed by expanded --changed PASS
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_a.py tests/test_b.py", raw_bytes=800, emitted_bytes=150,
+        exit_code=1, elapsed_ms=300, first_fail_id="tests/test_b.py::test_edge", kind="test", ts=t0 + 100,
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_a.py tests/test_b.py tests/test_c.py", raw_bytes=900,
+        emitted_bytes=26, exit_code=0, elapsed_ms=450, kind="test", ts=t0 + 140,
+    )
+
+    m = prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 200)
+    q = m["quality_guardrail"]
+    assert q["resolved_episodes"] == 3  # pytest (all), tests/test_bb_test.py, and space-joined --changed
+    assert q["open_episodes"] == 1  # only ruff lint episode remains open
+    assert q["continuous_recoveries"] == 3
+    assert q["afk_paused_recoveries"] == 0
+
+    # Mode 2 Falsification regressions:
+    # (a) Non-test command prefix ("mypy scripts/a.py") must NOT close repo-wide "mypy" failure
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="mypy", raw_bytes=500, emitted_bytes=90,
+        exit_code=1, elapsed_ms=200, first_fail_id="scripts/b.py:10", kind="typecheck", ts=t0 + 210,
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="mypy scripts/a.py", raw_bytes=300, emitted_bytes=25,
+        exit_code=0, elapsed_ms=120, kind="typecheck", ts=t0 + 220,
+    )
+    assert prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 225)["quality_guardrail"]["open_episodes"] == 2
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="mypy", raw_bytes=300, emitted_bytes=25,
+        exit_code=0, elapsed_ms=180, kind="typecheck", ts=t0 + 230,
+    )
+    assert prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 235)["quality_guardrail"]["open_episodes"] == 1
+
+    # (b) Filtered `-k` pytest run must NOT falsely close an unrelated test in the same file
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_foo.py", raw_bytes=600, emitted_bytes=90,
+        exit_code=1, elapsed_ms=150, first_fail_id="tests/test_foo.py::test_one", kind="test", ts=t0 + 240,
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_foo.py -k test_two", raw_bytes=300, emitted_bytes=25,
+        exit_code=0, elapsed_ms=90, kind="test", ts=t0 + 250,
+    )
+    assert prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 255)["quality_guardrail"]["open_episodes"] == 2
+
+    # (c) Space-joined collection failure (first_fail_id="") IS closed by superset space-joined PASS
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_x.py tests/test_y.py", raw_bytes=500, emitted_bytes=90,
+        exit_code=1, elapsed_ms=100, first_fail_id="", kind="test", ts=t0 + 260,
+    )
+    prism_gain.log_event(
+        tmp_path, tool="bb_test", target="tests/test_x.py tests/test_y.py tests/test_foo.py", raw_bytes=600,
+        emitted_bytes=25, exit_code=0, elapsed_ms=160, kind="test", ts=t0 + 275,
+    )
+    # Superset PASS closes BOTH (b) tests/test_foo.py and (c) tests/test_x.py tests/test_y.py; only ruff lint stays open!
+    m_final = prism_gain.compute_metrics([("ws", db_path)], days=0, now_ts=t0 + 280)
+    assert m_final["quality_guardrail"]["open_episodes"] == 1
+    assert m_final["quality_guardrail"]["resolved_episodes"] == 6
+
+
+def test_afk_guarded_rolling_mttr_quantiles_and_verification_cpu(tmp_path: Path) -> None:
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    t0 = 1_700_000_000.0
+
+    # Add repo_graph CPU time (250ms) + 2 continuous repairs -> < 3 samples => MTTR None
+    prism_gain.log_event(
+        ws_a, tool="repo_graph", mode="impact", target="core/a.py", emitted_bytes=120,
+        elapsed_ms=250, files_scanned=5, corpus_bytes=10_000, neighborhood_bytes=4000, ts=t0,
+    )
+    for idx, dur in enumerate((20.0, 40.0)):
+        base = t0 + 100 * (idx + 1)
+        prism_gain.log_event(
+            ws_a, tool="bb_test", target=f"tests/test_{idx}.py", raw_bytes=400, emitted_bytes=40,
+            exit_code=1, elapsed_ms=500, first_fail_id=f"tests/test_{idx}.py::test_x", ts=base,
+        )
+        prism_gain.log_event(
+            ws_a, tool="bb_test", target=f"tests/test_{idx}.py", raw_bytes=400, emitted_bytes=25,
+            exit_code=0, elapsed_ms=500, ts=base + dur,
+        )
+
+    m_under = prism_gain.compute_metrics([("a", ws_a / ".blackbox" / "prism_metrics.db")], days=0, now_ts=t0 + 500)
+    assert m_under["quality_guardrail"]["verification_cpu_s"] == 2.25
+    assert m_under["quality_guardrail"]["repair_mttr_p50_s"] is None
+    assert m_under["quality_guardrail"]["repair_mttr_p80_s"] is None
+
+    # Add an AFK-paused repair (gap 900s > 300s) in ws_a: MUST be excluded (never clamped to 300s!)
+    prism_gain.log_event(
+        ws_a, tool="bb_test", target="tests/test_afk.py", raw_bytes=400, emitted_bytes=40,
+        exit_code=1, elapsed_ms=250, first_fail_id="tests/test_afk.py::test_slow", ts=t0 + 600,
+    )
+    prism_gain.log_event(
+        ws_a, tool="bb_test", target="tests/test_afk.py", raw_bytes=400, emitted_bytes=25,
+        exit_code=0, elapsed_ms=250, ts=t0 + 1500,
+    )
+
+    # Add 22 more continuous repairs in ws_b (durations 10, 20, ..., 220s); rolling window W=20 keeps last 20 (30..220s)
+    for idx in range(1, 23):
+        base = t0 + 2000 + idx * 400
+        dur = float(idx * 10)
+        prism_gain.log_event(
+            ws_b, tool="bb_test", target=f"tests/test_w{idx}.py", raw_bytes=400, emitted_bytes=40,
+            exit_code=1, elapsed_ms=100, first_fail_id=f"tests/test_w{idx}.py::test_k", ts=base,
+        )
+        prism_gain.log_event(
+            ws_b, tool="bb_test", target=f"tests/test_w{idx}.py", raw_bytes=400, emitted_bytes=25,
+            exit_code=0, elapsed_ms=100, ts=base + dur,
+        )
+
+    m = prism_gain.compute_metrics(
+        [("a", ws_a / ".blackbox" / "prism_metrics.db"), ("b", ws_b / ".blackbox" / "prism_metrics.db")],
+        days=0,
+        now_ts=t0 + 20_000,
+    )
+    q = m["quality_guardrail"]
+    assert q["continuous_recoveries"] == 24
+    assert q["afk_paused_recoveries"] == 1
+    # Rolling last 20 continuous repairs are [30, 40, ..., 220] -> Type-7 P50 = 125.0s, P80 = 182.0s
+    assert q["repair_mttr_p50_s"] == 125.0
+    assert q["repair_mttr_p80_s"] == 182.0
+
+    term = prism_gain.render_terminal(m)
+    assert "repair MTTR p50 125.0s / p80 182.0s (1 AFK-paused)" in term
+    md = prism_gain.render_markdown(m)
+    assert "MTTR p50 `125.0s` / p80 `182.0s` (1 AFK-paused)" in md
+    for row in [ln for ln in md.splitlines() if ln.startswith("| **")]:
+        assert row.count("|") == 4, f"Broken Markdown table row: {row}"

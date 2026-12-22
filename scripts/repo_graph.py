@@ -35,7 +35,7 @@ import sys
 import time
 from typing import Any
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 FANOUT_COLLAPSE_THRESHOLD = 8  # Strictly > 8 (i.e. 9+ modules)
 MAX_IMPACT_LINES = 34
 MAX_MAP_BYTES = 11_800  # Strictly < 12,000 bytes (platform hard ceiling: 24,000)
@@ -195,6 +195,13 @@ def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
     }
 
 
+def _is_test_oracle(rel: str) -> bool:
+    name = Path(rel).name
+    return name != "conftest.py" and (
+        name.startswith("test_") or name.endswith(("_test.py", "_test.rs")) or ".test." in name or ".spec." in name
+    )
+
+
 def _norm_rel(path_str: str, root: Path) -> str:
     """Normalize a user-supplied or discovered path into a POSIX repo-relative string."""
     cleaned = path_str.strip().replace("\\", "/")
@@ -286,6 +293,7 @@ def _parse_with_ast(source: str, rel_posix: str) -> dict[str, Any]:
     from_imports: list[dict[str, Any]] = []
     symbols: list[dict[str, Any]] = []
     base_classes: list[str] = []
+    touches_sys_path = False
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -293,12 +301,15 @@ def _parse_with_ast(source: str, rel_posix: str) -> dict[str, Any]:
                 imports.append(alias.name)
         elif isinstance(node, ast.ImportFrom):
             from_imports.append(
-                {
-                    "module": node.module or "",
-                    "names": [alias.name for alias in node.names],
-                    "level": node.level or 0,
-                }
+                {"module": node.module or "", "names": [alias.name for alias in node.names], "level": node.level or 0}
             )
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "path"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"
+        ):
+            touches_sys_path = True
 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -313,13 +324,7 @@ def _parse_with_ast(source: str, rel_posix: str) -> dict[str, Any]:
                     pass
             sig = f"{prefix} {node.name}({_format_args(node.args)}){ret}"
             symbols.append(
-                {
-                    "name": node.name,
-                    "kind": "def",
-                    "signature": sig,
-                    "lineno": node.lineno,
-                    "public": not node.name.startswith("_"),
-                }
+                {"name": node.name, "kind": "def", "signature": sig, "lineno": node.lineno, "public": not node.name.startswith("_")}
             )
         elif isinstance(node, ast.ClassDef):
             bases: list[str] = []
@@ -338,14 +343,7 @@ def _parse_with_ast(source: str, rel_posix: str) -> dict[str, Any]:
                     if not item.name.startswith("_") or item.name == "__init__":
                         methods.append(f"{item.name}({_format_args(item.args)})")
             symbols.append(
-                {
-                    "name": node.name,
-                    "kind": "class",
-                    "signature": f"class {node.name}{base_s}",
-                    "lineno": node.lineno,
-                    "public": not node.name.startswith("_"),
-                    "methods": methods[:6],
-                }
+                {"name": node.name, "kind": "class", "signature": f"class {node.name}{base_s}", "lineno": node.lineno, "public": not node.name.startswith("_"), "methods": methods[:6]}
             )
 
     return {
@@ -355,6 +353,7 @@ def _parse_with_ast(source: str, rel_posix: str) -> dict[str, Any]:
         "from_imports": from_imports,
         "symbols": symbols,
         "base_classes": sorted(set(base_classes)),
+        "touches_sys_path": touches_sys_path,
     }
 
 
@@ -383,11 +382,7 @@ def _parse_with_regex_fallback(
             level = len(raw_mod) - len(raw_mod.lstrip("."))
             mod = raw_mod.lstrip(".")
             raw_names = m_from.group(2).replace("(", "").replace(")", "")
-            names = [
-                n.strip().split(" as ")[0].strip()
-                for n in raw_names.split(",")
-                if n.strip()
-            ]
+            names = [n.strip().split(" as ")[0].strip() for n in raw_names.split(",") if n.strip()]
             from_imports.append({"module": mod, "names": names, "level": level})
             continue
 
@@ -401,14 +396,7 @@ def _parse_with_regex_fallback(
                     if b_clean:
                         base_classes.add(b_clean)
             symbols.append(
-                {
-                    "name": cname,
-                    "kind": "class",
-                    "signature": f"class {cname}{bases_raw}",
-                    "lineno": lineno,
-                    "public": not cname.startswith("_"),
-                    "methods": [],
-                }
+                {"name": cname, "kind": "class", "signature": f"class {cname}{bases_raw}", "lineno": lineno, "public": not cname.startswith("_"), "methods": []}
             )
             seen_sym_names.add(cname)
             continue
@@ -422,13 +410,7 @@ def _parse_with_regex_fallback(
                 args_s = args_s[:81] + "..."
             prefix = "async def" if is_async else "def"
             symbols.append(
-                {
-                    "name": fname,
-                    "kind": "def",
-                    "signature": f"{prefix} {fname}({args_s})",
-                    "lineno": lineno,
-                    "public": not fname.startswith("_"),
-                }
+                {"name": fname, "kind": "def", "signature": f"{prefix} {fname}({args_s})", "lineno": lineno, "public": not fname.startswith("_")}
             )
             seen_sym_names.add(fname)
 
@@ -457,6 +439,8 @@ def _parse_with_regex_fallback(
         "from_imports": from_imports,
         "symbols": symbols,
         "base_classes": sorted(base_classes),
+        "touches_sys_path": bool(re.search(r"\bsys\.path\b", source))
+        or bool((prior_entry or {}).get("touches_sys_path")),
     }
 
 
@@ -476,6 +460,7 @@ class RepoGraph:
         self.warnings: list[str] = []
         self.pools: dict[str, dict[str, Any]] = {}  # dir_posix -> {members, canary, count}
         self.file_to_pool: dict[str, str] = {}  # rel_posix -> dir_posix
+        self._unique_stems: dict[str, str] = {}
 
     def build(self) -> None:
         prior_cache = self._load_cache() if self.use_cache else {}
@@ -705,10 +690,31 @@ class RepoGraph:
                             return cand
         return None
 
+    def _resolve_python_import(
+        self, importer_rel: str, mod_name: str, touches_sys_path: bool
+    ) -> str | None:
+        hit = self._resolve_module(mod_name)
+        if hit:
+            return hit
+        if mod_name and "." not in mod_name and mod_name not in sys.stdlib_module_names:
+            parent = Path(importer_rel).parent.as_posix()
+            init_rel = f"{parent}/__init__.py" if parent != "." else "__init__.py"
+            if init_rel not in self.files:
+                sib = f"{parent}/{mod_name}.py" if parent != "." else f"{mod_name}.py"
+                if sib in self.files and sib != importer_rel:
+                    return sib
+            if touches_sys_path and mod_name in self._unique_stems and self._unique_stems[mod_name] != importer_rel:
+                return self._unique_stems[mod_name]
+        return None
+
     def _build_edges(self) -> None:
+        stem_map: dict[str, list[str]] = defaultdict(list)
         for rel_posix in self.files:
             for mod in _module_names_for_file(rel_posix):
                 self.module_to_file.setdefault(mod, rel_posix)
+            if rel_posix.endswith(".py") and Path(rel_posix).name not in ("__init__.py", "conftest.py"):
+                stem_map[Path(rel_posix).stem].append(rel_posix)
+        self._unique_stems = {s: ps[0] for s, ps in stem_map.items() if len(ps) == 1}
 
         for rel_posix, entry in self.files.items():
             for raw_spec in entry.get("raw_imports", []):
@@ -717,8 +723,9 @@ class RepoGraph:
                     self.imports_map[rel_posix].add(target)
                     self.imported_by[target].add(rel_posix)
 
+            touches_sp = bool(entry.get("touches_sys_path"))
             for imp in entry.get("imports", []):
-                target = self._resolve_module(imp)
+                target = self._resolve_python_import(rel_posix, imp, touches_sp)
                 if target and target != rel_posix:
                     self.imports_map[rel_posix].add(target)
                     self.imported_by[target].add(rel_posix)
@@ -727,13 +734,9 @@ class RepoGraph:
                 level = int(fi.get("level", 0) or 0)
                 mod = str(fi.get("module", "") or "")
                 names = [str(n) for n in fi.get("names", [])]
-
                 if level > 0:
                     base_parts = self._resolve_relative_base(rel_posix, level)
-                    if mod:
-                        full_mod = ".".join(base_parts + mod.split("."))
-                    else:
-                        full_mod = ".".join(base_parts)
+                    full_mod = ".".join(base_parts + mod.split(".")) if mod else ".".join(base_parts)
                 else:
                     full_mod = mod
 
@@ -742,14 +745,22 @@ class RepoGraph:
                     if name == "*":
                         continue
                     sub_mod = f"{full_mod}.{name}" if full_mod else name
-                    sub_target = self._resolve_module(sub_mod)
+                    sub_target = (
+                        self._resolve_python_import(rel_posix, sub_mod, touches_sp)
+                        if level == 0 and not full_mod
+                        else self._resolve_module(sub_mod)
+                    )
                     if sub_target and sub_target != rel_posix:
                         self.imports_map[rel_posix].add(sub_target)
                         self.imported_by[sub_target].add(rel_posix)
                         matched_any = True
 
                 if full_mod:
-                    base_target = self._resolve_module(full_mod)
+                    base_target = (
+                        self._resolve_python_import(rel_posix, full_mod, touches_sp)
+                        if level == 0
+                        else self._resolve_module(full_mod)
+                    )
                     if base_target and base_target != rel_posix:
                         if not matched_any or not base_target.endswith("__init__.py"):
                             self.imports_map[rel_posix].add(base_target)
@@ -1090,13 +1101,42 @@ class RepoGraph:
                 note = f" | {c['contract']}" if c["contract"] else ""
                 lines.append(f"  - {c['source']} {arrow} {c['target']} [{c['kind']}]{note}")
 
-        adr_lines = _active_adr_lines(self.root, matched_files)
-        cap = MAX_IMPACT_LINES - len(adr_lines)
+        oracles = {f for f in matched_files if _is_test_oracle(f)}
+        frontier, seen = set(matched_files), set(matched_files)
+        for _ in range(2):
+            nxt = {c for node in frontier for c in self.imported_by.get(node, ())}
+            for node in frontier:
+                for e in self.couplings:
+                    if e["source"] == node or e["target"] == node:
+                        nxt.add(e["target"] if e["source"] == node else e["source"])
+            nxt -= seen
+            seen |= nxt
+            oracles.update(c for c in nxt if _is_test_oracle(c))
+            frontier = nxt
+        conv = {
+            n
+            for f in matched_files
+            if Path(f).stem not in ("__init__", "conftest")
+            for n in (f"test_{Path(f).stem}.py", f"{Path(f).stem}_test.py")
+        }
+        if conv:
+            oracles.update(c for c in self.files if Path(c).name in conv)
+
+        n_t, n_c, n_o = len(matched_files), len(all_callers) + len(couplings), len(oracles)
+        choke = " (chokepoint)" if n_c >= 3 else ""
+        env = (
+            "WAVE0_ADD_ORACLE_THEN_EDIT"
+            if n_o == 0
+            else ("DIRECT_SURGERY" if n_t <= 2 and n_c == 0 else "DIRECT_IF_INTERNAL | TASK0_THEN_FANOUT_IF_SIGNATURE_CHANGES")
+        )
+        topo_line = f"Topology: {n_t} target(s), {len(all_callers)} caller(s){choke}, {n_o} 2-hop test oracle(s) -> {env}"
+        footer = [topo_line, *_active_adr_lines(self.root, matched_files)]
+        cap = MAX_IMPACT_LINES - len(footer)
         if len(lines) > cap:
             kept = lines[: cap - 1]
             kept.append(f"... ({len(lines) - len(kept)} lines truncated; cap < 35)")
             lines = kept
-        lines.extend(adr_lines)
+        lines.extend(footer)
         return "\n".join(lines)
 
     def _one_hop_neighbors(self, file_set: set[str]) -> tuple[set[str], set[str]]:
@@ -1117,62 +1157,69 @@ class RepoGraph:
                         deps.add(edge["source"])
         return deps - file_set, consumers - file_set
 
-    def render_lock_check(self, w1_raw: list[str], w2_raw: list[str]) -> str:
-        """Check direct overlaps, direct cross-edges, and shared 1-hop chokepoints."""
-        w1 = {_norm_rel(p, self.root) for p in w1_raw if p.strip()}
-        w2 = {_norm_rel(p, self.root) for p in w2_raw if p.strip()}
+    def render_lock_check(
+        self, w1_raw: list[str], w2_raw: list[str], *extra_groups: list[str]
+    ) -> str:
+        """Check direct overlaps, direct cross-edges, and shared 1-hop chokepoints across N >= 2 workers."""
+        wsets = [{_norm_rel(p, self.root) for p in g if p.strip()} for g in (w1_raw, w2_raw, *extra_groups)]
+        all_targets = sorted(set().union(*wsets))
+        fmt_lock = lambda ids: f"WRITE: W{ids[0]} | READ-ONLY: {', '.join(f'W{k}' for k in ids[1:])}"  # noqa: E731
+        overlaps = {
+            f: [idx + 1 for idx, w in enumerate(wsets) if f in w]
+            for f in all_targets
+            if sum(f in w for w in wsets) >= 2
+        }
 
-        direct_overlap = sorted(w1 & w2)
-
-        # Direct cross-edges between W1 and W2
         cross_edges: list[str] = []
-        for a in sorted(w1):
-            for b in sorted(w2):
-                if b in self.imports_map.get(a, set()):
-                    cross_edges.append(f"{a} -> {b} (AST import)")
-                if a in self.imports_map.get(b, set()):
-                    cross_edges.append(f"{b} -> {a} (AST import)")
-        for edge in self.couplings:
-            s, t = edge["source"], edge["target"]
-            if (s in w1 and t in w2) or (s in w2 and t in w1):
-                cross_edges.append(f"{s} <-> {t} (couplings.json: {edge['kind']})")
+        for i in range(len(wsets)):
+            for j in range(i + 1, len(wsets)):
+                wi, wj = wsets[i], wsets[j]
+                for a in sorted(wi):
+                    for b in sorted(wj):
+                        if b in self.imports_map.get(a, set()):
+                            cross_edges.append(f"{a} -> {b} (AST import)")
+                        if a in self.imports_map.get(b, set()):
+                            cross_edges.append(f"{b} -> {a} (AST import)")
+                for edge in self.couplings:
+                    s, t = edge["source"], edge["target"]
+                    if (s in wi and t in wj) or (s in wj and t in wi):
+                        cross_edges.append(f"{s} <-> {t} (couplings.json: {edge['kind']})")
 
-        w1_deps, w1_consumers = self._one_hop_neighbors(w1)
-        w2_deps, w2_consumers = self._one_hop_neighbors(w2)
+        neighbors = [self._one_hop_neighbors(w) for w in wsets]
+        deps_list, cons_list = [nb[0] for nb in neighbors], [nb[1] for nb in neighbors]
 
-        shared_deps = sorted((w1_deps & w2_deps) - set(direct_overlap))
-        shared_consumers = sorted((w1_consumers & w2_consumers) - set(direct_overlap) - set(shared_deps))
+        def shared_holders(buckets: list[set[str]], exclude: set[str]) -> dict[str, list[int]]:
+            out: dict[str, list[int]] = {}
+            for f in sorted(set().union(*buckets) - exclude):
+                holders = [idx + 1 for idx, b in enumerate(buckets) if f in b]
+                if len(holders) >= 2:
+                    owners = [idx + 1 for idx, w in enumerate(wsets) if f in w]
+                    out[f] = [owners[0], *[k for k in holders if k != owners[0]]] if owners else holders
+            return out
 
-        lines: list[str] = []
-        has_conflict = bool(direct_overlap or cross_edges or shared_deps or shared_consumers)
-        if not has_conflict:
-            lines.append("LOCK-CHECK: CLEAN (disjoint scopes, 0 shared 1-hop chokepoints)")
-            lines.append(f"  W1 ({len(w1)}): {', '.join(sorted(w1))}")
-            lines.append(f"  W2 ({len(w2)}): {', '.join(sorted(w2))}")
+        shared_deps = shared_holders(deps_list, set(overlaps))
+        shared_consumers = shared_holders(cons_list, set(overlaps) | set(shared_deps))
+
+        if not (overlaps or cross_edges or shared_deps or shared_consumers):
+            lines = ["LOCK-CHECK: CLEAN (disjoint scopes, 0 shared 1-hop chokepoints)"]
+            lines.extend(f"  W{idx} ({len(w)}): {', '.join(sorted(w))}" for idx, w in enumerate(wsets, 1))
             return "\n".join(lines)
 
-        lines.append("LOCK-CHECK: CHOKEPOINTS DETECTED")
-        if direct_overlap:
+        lines = ["LOCK-CHECK: CHOKEPOINTS DETECTED"]
+        if overlaps:
             lines.append("Direct Path Overlaps:")
-            for f in direct_overlap:
-                lines.append(f"  - {f}  => Lock: WRITE: W1 | READ-ONLY: W2")
-
+            lines.extend(f"  - {f}  => Lock: {fmt_lock(ids)}" for f, ids in overlaps.items())
         if cross_edges:
             lines.append("Direct Cross-Worker Couplings:")
-            for e in sorted(set(cross_edges)):
-                lines.append(f"  - {e}")
-
+            lines.extend(f"  - {e}" for e in sorted(set(cross_edges)))
         if shared_deps:
             lines.append("Shared 1-Hop Dependency / Fixture Chokepoints:")
-            for f in shared_deps:
+            for f, ids in shared_deps.items():
                 tag = " (pytest fixture)" if Path(f).name == "conftest.py" else ""
-                lines.append(f"  - {f}{tag}  => Lock: WRITE: W1 | READ-ONLY: W2")
-
+                lines.append(f"  - {f}{tag}  => Lock: {fmt_lock(ids)}")
         if shared_consumers:
             lines.append("Shared 1-Hop Integration Consumers:")
-            for f in shared_consumers:
-                lines.append(f"  - {f}  => Lock: WRITE: W1 | READ-ONLY: W2")
-
+            lines.extend(f"  - {f}  => Lock: {fmt_lock(ids)}" for f, ids in shared_consumers.items())
         return "\n".join(lines)
 
     def render_module_map(self) -> str:
@@ -1235,18 +1282,10 @@ class RepoGraph:
         content = "\n".join(sections).rstrip() + "\n"
 
         # Enforce strict < 12,000-byte budget cleanly on line boundaries.
-        while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(hub_rows) > 6:
-            hub_rows.pop()
-            sections = header + hub_rows + pool_rows + coupling_rows
-            content = "\n".join(sections).rstrip() + "\n"
-        while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(coupling_rows) > 3:
-            coupling_rows.pop()
-            sections = header + hub_rows + pool_rows + coupling_rows
-            content = "\n".join(sections).rstrip() + "\n"
-        while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(pool_rows) > 3:
-            pool_rows.pop()
-            sections = header + hub_rows + pool_rows + coupling_rows
-            content = "\n".join(sections).rstrip() + "\n"
+        for rows, min_keep in ((hub_rows, 6), (coupling_rows, 3), (pool_rows, 3)):
+            while len(content.encode("utf-8")) > MAX_MAP_BYTES and len(rows) > min_keep:
+                rows.pop()
+                content = "\n".join(header + hub_rows + pool_rows + coupling_rows).rstrip() + "\n"
 
         return content
 
@@ -1310,15 +1349,12 @@ class RepoGraph:
         )
 
     def lock_check_telemetry_meta(
-        self, w1_raw: list[str], w2_raw: list[str]
+        self, w1_raw: list[str], w2_raw: list[str], *extra_groups: list[str]
     ) -> tuple[str, int, dict[str, Any]]:
         """Return `(canonical_target, slice_capped_bytes, meta_dict)` for a `--lock-check` query."""
-        w1 = {_norm_rel(p, self.root) for p in w1_raw if p.strip()}
-        w2 = {_norm_rel(p, self.root) for p in w2_raw if p.strip()}
-        canonical = f"lock:{','.join(sorted(w1))}--{','.join(sorted(w2))}"
-        w1_deps, _ = self._one_hop_neighbors(w1)
-        w2_deps, _ = self._one_hop_neighbors(w2)
-        neighborhood = w1 | w2 | w1_deps | w2_deps
+        wsets = [{_norm_rel(p, self.root) for p in g if p.strip()} for g in (w1_raw, w2_raw, *extra_groups)]
+        canonical = "lock:" + "--".join(",".join(sorted(w)) for w in wsets)
+        neighborhood = set().union(*wsets, *(self._one_hop_neighbors(w)[0] for w in wsets))
         total_bytes, credited = self.credited_neighborhood_slices(neighborhood)
         return (
             canonical,
@@ -1680,28 +1716,31 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             i += 2
             continue
         if tok == "--lock-check":
-            rest = argv[i + 1 :]
-            if "--" not in rest:
+            groups: list[list[str]] = [[]]
+            for item in argv[i + 1 :]:
+                if item == "--":
+                    groups.append([])
+                else:
+                    groups[-1].append(item)
+            if len(groups) < 2:
                 raise ValueError("--lock-check requires `--` separator: --lock-check <W1...> -- <W2...>")
-            sep = rest.index("--")
-            w1_raw = rest[:sep]
-            tail = rest[sep + 1 :]
-            # Allow optional trailing --root / --no-cache after W2 list
-            w2_raw: list[str] = []
-            j = 0
+            tail, last_clean, j = groups[-1], [], 0
             while j < len(tail):
-                if tail[j] == "--root" and j + 1 < len(tail):
+                if tail[j] == "--root":
+                    if j + 1 >= len(tail):
+                        raise ValueError("--root requires a directory path")
                     opts["root"] = Path(tail[j + 1])
                     j += 2
                 elif tail[j] == "--no-cache":
                     opts["no_cache"] = True
                     j += 1
                 else:
-                    w2_raw.append(tail[j])
+                    last_clean.append(tail[j])
                     j += 1
-            if not w1_raw or not w2_raw:
-                raise ValueError("--lock-check requires at least one file on both sides of `--`")
-            opts["lock_check"] = (w1_raw, w2_raw)
+            groups[-1] = last_clean
+            if any(not g for g in groups):
+                raise ValueError("--lock-check requires at least one file in each `--`-separated group")
+            opts["lock_check"] = tuple(groups)
             return opts
         raise ValueError(f"Unknown argument: {tok}")
     return opts
@@ -1711,7 +1750,7 @@ def _usage() -> str:
     return (
         "Usage:\n"
         "  python scripts/repo_graph.py [--root <dir>] --impact <symbol_or_file>\n"
-        "  python scripts/repo_graph.py [--root <dir>] --lock-check <W1_files...> -- <W2_files...>\n"
+        "  python scripts/repo_graph.py [--root <dir>] --lock-check <W1_files...> -- <W2_files...> [-- <W3_files...> ...]\n"
         "  python scripts/repo_graph.py [--root <dir>] --write-map\n"
         "  python scripts/repo_graph.py [--root <dir>] --verify-couplings   # run couplings.json asserts\n"
         "  python scripts/repo_graph.py [--root <dir>] --outline <file>     # read-only outline (> 400 lines)\n"
@@ -1792,11 +1831,11 @@ def main(argv: list[str] | None = None) -> int:
             meta_json=meta,
         )
     if opts["lock_check"]:
-        w1, w2 = opts["lock_check"]
-        out = graph.render_lock_check(w1, w2)
+        groups = opts["lock_check"]
+        out = graph.render_lock_check(*groups)
         print(out)
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        target_key, nb_bytes, meta = graph.lock_check_telemetry_meta(w1, w2)
+        target_key, nb_bytes, meta = graph.lock_check_telemetry_meta(*groups)
         _log_metric(
             graph.root,
             tool="repo_graph",

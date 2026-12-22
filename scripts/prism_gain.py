@@ -19,6 +19,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 import json
@@ -37,6 +38,9 @@ AST_DEDUP_WINDOW_S = 600.0  # 10 minutes (legacy target-level fallback)
 AST_FILE_SESSION_WINDOW_S = 1800.0  # 30 minutes (file-level path-hash session dedup)
 SLICE_CAP_BYTES = 12_000  # ~3,000 tokens per credited file
 EPISODE_GAP_S = 1800.0  # 30 minutes
+AFK_GAP_S = 300.0  # 5 minutes max inter-event gap for continuous repair MTTR
+MTTR_WINDOW = 20
+MTTR_MIN_SAMPLES = 3
 BUSY_TIMEOUT_MS = 300
 
 WRITE_MAP_MODES = frozenset({"write-map", "write_map"})
@@ -233,6 +237,7 @@ class _OpenEpisode:
     target: str
     fail_count: int
     first_fail_id: str
+    first_fail_ts: float
     last_ts: float
 
 
@@ -300,6 +305,19 @@ def _load_events(db_paths: list[tuple[str, Path]], since_ts: float | None) -> li
             conn.close()
     rows.sort(key=lambda r: (r.ts, r.workspace, r.id))
     return rows
+
+
+def _norm_target(raw: str) -> str:
+    t = raw.strip().replace("\\", "/")
+    return t[2:] if t.startswith("./") else t
+
+
+def _quantile(vals: list[float], q: float) -> float | None:
+    if len(vals) < MTTR_MIN_SAMPLES:
+        return None
+    idx = q * (len(vals) - 1)
+    lo = int(idx)
+    return round(vals[lo] * (1.0 - (idx - lo)) + vals[min(lo + 1, len(vals) - 1)] * (idx - lo), 1)
 
 
 def _matches_fail_prefix(pass_target: str, fail_id: str) -> bool:
@@ -504,19 +522,21 @@ def compute_metrics(
         else (recall_emitted_tokens / recall_raw_fail_tokens) * 100.0
     )
 
-    # --- (d) Quality Guardrail (Pass Rate & Episode-Based 1-Shot Recovery) ---
+    # --- (d) Quality Guardrail (Pass Rate, Episode Recovery & Clock-Poison-Proof Timing) ---
     # Exclude `kind == "diff"` (inspection diffs are not pass/fail verification gates).
+    verification_cpu_s = round(sum(max(0, e.elapsed_ms) for e in events if e.tool in ("bb_test", "repo_graph")) / 1000.0, 2)
+    ws_ts: dict[str, list[float]] = defaultdict(list)
+    for ev in events:
+        ws_ts[ev.workspace].append(ev.ts)
+
     qg_tests = [e for e in bb_tests if _normalize_kind(e.kind) != "diff"]
     qg_total_runs = len(qg_tests)
     qg_pass_runs = sum(1 for e in qg_tests if e.exit_code == 0)
-    pass_rate_pct = (
-        None if qg_total_runs == 0 else (qg_pass_runs / qg_total_runs) * 100.0
-    )
+    pass_rate_pct = None if qg_total_runs == 0 else (qg_pass_runs / qg_total_runs) * 100.0
 
     open_by_ws: dict[str, dict[tuple[str, str], _OpenEpisode]] = defaultdict(dict)
-    one_shot_recoveries = 0
-    multi_shot_recoveries = 0
-    open_episodes = 0
+    one_shot_recoveries = multi_shot_recoveries = open_episodes = afk_paused_recoveries = 0
+    continuous_repairs: list[tuple[float, float]] = []
 
     def _expire_stale(ws: str, cur_ts: float) -> None:
         nonlocal open_episodes
@@ -545,30 +565,47 @@ def compute_metrics(
                 if e.first_fail_id:
                     ep.first_fail_id = e.first_fail_id
             else:
-                active[ep_key] = _OpenEpisode(
-                    kind=e_kind,
-                    target=e.target,
-                    fail_count=1,
-                    first_fail_id=e.first_fail_id,
-                    last_ts=e.ts,
-                )
+                active[ep_key] = _OpenEpisode(e_kind, e.target, 1, e.first_fail_id, e.ts, e.ts)
         else:
-            # 1. Exact (kind, target) resolution
-            resolved_keys: list[tuple[str, str]] = []
-            if ep_key in active:
-                resolved_keys.append(ep_key)
-            # 2. Narrowed PASS matching an open episode's first_fail_id prefix within same kind
+            norm_t = _norm_target(e.target)
+            raw_parts = e.target.split()
+            is_filtered = any(p in ("-k", "-m") or p.startswith(("-k=", "-m=")) for p in raw_parts)
+            is_ws_all = e_kind == "test" and not is_filtered and norm_t in ("pytest (all)", ".", "*")
+            if e_kind == "test":
+                toks = [] if (is_filtered or is_ws_all) else [_norm_target(t) for t in raw_parts if not t.startswith("-")]
+            else:
+                toks = [norm_t] if norm_t else []
+            resolved_keys: list[tuple[str, str]] = [ep_key] if ep_key in active else []
             for k, ep in list(active.items()):
                 if k in resolved_keys or ep.kind != e_kind:
                     continue
-                if _matches_fail_prefix(e.target, ep.first_fail_id):
+                ep_t = _norm_target(ep.target)
+                ep_parts = ep.target.split()
+                ep_filt = any(p in ("-k", "-m") or p.startswith(("-k=", "-m=")) for p in ep_parts)
+                ep_toks = (
+                    [_norm_target(t) for t in ep_parts if not t.startswith("-")]
+                    if (ep.kind == "test" and not ep_filt and ep_t not in ("pytest (all)", ".", "*"))
+                    else []
+                )
+                if (
+                    is_ws_all
+                    or any(tok == ep_t or _matches_fail_prefix(tok, ep.first_fail_id) or _matches_fail_prefix(tok, ep_t) for tok in toks)
+                    or (bool(ep_toks) and bool(toks) and all(any(tok == et or _matches_fail_prefix(tok, et) for tok in toks) for et in ep_toks))
+                ):
                     resolved_keys.append(k)
+            ts_list = ws_ts[ws]
             for k in resolved_keys:
                 ep = active.pop(k)
                 if ep.fail_count == 1:
                     one_shot_recoveries += 1
                 else:
                     multi_shot_recoveries += 1
+                seq = ts_list[bisect_left(ts_list, ep.first_fail_ts) : bisect_right(ts_list, e.ts)]
+                max_gap = max((seq[i] - seq[i - 1] for i in range(1, len(seq))), default=0.0)
+                if max_gap <= AFK_GAP_S:
+                    continuous_repairs.append((e.ts, max(0.0, e.ts - ep.first_fail_ts)))
+                else:
+                    afk_paused_recoveries += 1
 
     # Remaining active episodes at end of time window stay open/unresolved
     for active in open_by_ws.values():
@@ -578,6 +615,8 @@ def compute_metrics(
     one_shot_recovery_pct = (
         None if resolved_episodes == 0 else (one_shot_recoveries / resolved_episodes) * 100.0
     )
+    continuous_repairs.sort(key=lambda item: item[0])
+    recent_mttr = sorted(d for _, d in continuous_repairs[-MTTR_WINDOW:])
 
     # --- (e) Dual 500k Window Runway ---
     ref_window = max(1, int(window))
@@ -647,6 +686,11 @@ def compute_metrics(
             "one_shot_recovery_pct": None
             if one_shot_recovery_pct is None
             else round(one_shot_recovery_pct, 2),
+            "verification_cpu_s": verification_cpu_s,
+            "continuous_recoveries": len(continuous_repairs),
+            "afk_paused_recoveries": afk_paused_recoveries,
+            "repair_mttr_p50_s": _quantile(recent_mttr, 0.50),
+            "repair_mttr_p80_s": _quantile(recent_mttr, 0.80),
         },
         "runway": {
             "window_tokens": ref_window,
@@ -757,6 +801,11 @@ def render_terminal(metrics: dict[str, Any]) -> str:
             f"({_fmt_pct(q['one_shot_recovery_pct'])}) | open episodes: {q['open_episodes']}"
         ),
         (
+            f"   Verify & MTTR      : verify CPU {q['verification_cpu_s']:.1f}s | "
+            + (f"repair MTTR p50 {q['repair_mttr_p50_s']:.1f}s / p80 {q['repair_mttr_p80_s']:.1f}s" if q["repair_mttr_p50_s"] is not None else "repair MTTR N/A (<3 continuous)")
+            + (f" ({q['afk_paused_recoveries']} AFK-paused)" if q["afk_paused_recoveries"] else "")
+        ),
+        (
             f"e) {_fmt_int(w['window_tokens'])} Runway     : "
             f"Hard Measured {_fmt_int(w['hard_measured_tokens'])} tok ({w['hard_measured_pct']:.2f}%) | "
             f"Est. Effective {_fmt_int(w['estimated_effective_tokens'])} tok ({w['estimated_effective_pct']:.2f}%)"
@@ -835,8 +884,9 @@ def render_markdown(metrics: dict[str, Any]) -> str:
         ),
         (
             f"| **Quality Guardrail** | `{_fmt_pct(q['pass_rate_pct'])}` pass | "
-            f"1-shot recovery `{q['one_shot_recoveries']}/{q['resolved_episodes']}` "
-            f"(`{_fmt_pct(q['one_shot_recovery_pct'])}`); open episodes: `{q['open_episodes']}` |"
+            f"1-shot recovery `{q['one_shot_recoveries']}/{q['resolved_episodes']}` (`{_fmt_pct(q['one_shot_recovery_pct'])}`); open episodes: `{q['open_episodes']}` · verify CPU `{q['verification_cpu_s']:.1f}s` · "
+            + (f"MTTR p50 `{q['repair_mttr_p50_s']:.1f}s` / p80 `{q['repair_mttr_p80_s']:.1f}s`" if q["repair_mttr_p50_s"] is not None else "MTTR `N/A`")
+            + (f" ({q['afk_paused_recoveries']} AFK-paused)" if q["afk_paused_recoveries"] else "") + " |"
         ),
         (
             f"| **Hard Measured Runway** | `{w['hard_measured_pct']:.2f}%` | "
