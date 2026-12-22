@@ -288,3 +288,60 @@ def test_multi_kind_telemetry_payload_and_plain_summary(tmp_path: Path) -> None:
     assert "~15 tok/run emitted · 98.8% CLI noise blocked" in md_text
     assert "check/build/diff: 3 runs (" in md_text
     assert "scripts/secret.py" not in md_text
+
+
+def test_universal_standalone_html_and_live_http_panel(tmp_path: Path) -> None:
+    """Verify --html snapshot and --serve localhost panel work across any harness (zero MCP)."""
+    import threading
+    from urllib.request import urlopen
+
+    ws = tmp_path / "ws_panel"
+    ws.mkdir()
+    prism_gain.log_event(
+        ws, tool="bb_test", target="tests/test_x.py", raw_bytes=16000, emitted_bytes=80,
+        exit_code=0, elapsed_ms=1200, kind="test"
+    )
+    prism_gain.log_event(
+        ws, tool="bb_test", target="ruff check .", raw_bytes=8000, emitted_bytes=60,
+        exit_code=0, elapsed_ms=400, kind="lint"
+    )
+
+    # 1. --html standalone snapshot export
+    out_html = ws / ".blackbox" / "panel.html"
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "prism_gain.py"), "--root", str(ws), "--days", "0", "--html", str(out_html)],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert out_html.is_file()
+    doc = out_html.read_text(encoding="utf-8")
+    assert 'id="prism-standalone-data"' in doc
+    assert 'id="qualCpu"' in doc and 'id="qualMttr"' in doc
+    m = re.search(r'<script id="prism-standalone-data" type="application/json">(.*?)</script>', doc, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert embedded["mode"] == "snapshot"
+    assert embedded["metrics"]["stdout"]["bb_test_runs"] == 2
+    assert embedded["metrics"]["quality_guardrail"]["verification_cpu_s"] == 1.6
+    assert "| **Stdout Compression** |" in embedded["markdown"]
+
+    # 2. Live 127.0.0.1 HTTP server (/, /api/metrics, /api/markdown)
+    srv = prism_gain._make_dashboard_server(ws, default_days=0, default_window=500_000, port=0)
+    host, port = srv.server_address[:2]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urlopen(f"http://{host}:{port}/", timeout=5) as r:
+            body = r.read().decode("utf-8")
+            assert r.status == 200 and '"mode":"http"' in body
+        with urlopen(f"http://{host}:{port}/api/metrics?days=0&window=200000", timeout=5) as r:
+            api_m = json.loads(r.read().decode("utf-8"))
+            assert api_m["metrics"]["window_tokens"] == 200_000
+            assert api_m["metrics"]["stdout"]["bb_test_runs"] == 2
+        with urlopen(f"http://{host}:{port}/api/markdown?days=0", timeout=5) as r:
+            api_md = json.loads(r.read().decode("utf-8"))
+            assert "img.shields.io/badge/Stdout%20Compression-" in api_md["markdown"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)

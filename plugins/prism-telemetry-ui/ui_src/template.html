@@ -630,6 +630,7 @@
       <div class="actions">
         <button id="refreshBtn" type="submit" class="primary">Refresh</button>
         <button id="copyMdBtn" type="button">Export MD</button>
+        <button id="themeToggleBtn" type="button" hidden title="Toggle dark/light theme">Theme</button>
       </div>
     </form>
 
@@ -731,6 +732,8 @@
         <div id="qualBig" class="kpi-big">N/A</div>
         <div class="kpi-rows">
           <div class="kpi-row"><span>Green pass rate</span><strong id="qualPass">N/A (0/0)</strong></div>
+          <div class="kpi-row"><span>Verify CPU</span><strong id="qualCpu">0.0s</strong></div>
+          <div class="kpi-row"><span>Repair MTTR (p50/p80)</span><strong id="qualMttr">N/A</strong></div>
           <div class="episodes-strip">
             <span id="epOne" class="ep-pill one">1-shot: 0</span>
             <span id="epMulti" class="ep-pill multi">multi: 0</span>
@@ -754,6 +757,7 @@
     </footer>
   </div>
 
+  <!-- __PRISM_STANDALONE_DATA__ -->
   <script type="module">
 /* __PRISM_APP_BUNDLE__ */
   </script>

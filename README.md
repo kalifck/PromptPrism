@@ -152,6 +152,9 @@ python scripts/repo_graph.py --graduate-adr "Float32 stride is 8" --why "..." --
 
 # 5. Inspect Context ROI & Recall Telemetry (human/README analytics; silent WAL ledger)
 python scripts/prism_gain.py --days 7 --window 500000
+python scripts/prism_gain.py --serve                # Live interactive browser panel (OpenCode/T3/Claude/Codex/any harness!)
+python scripts/prism_gain.py --open                 # One-shot self-contained HTML snapshot in browser
+python scripts/prism_gain.py --html                 # Write .blackbox/telemetry_dashboard.html (offline / CI artifact)
 python scripts/prism_gain.py --markdown             # Aggregate-only README table + Shields.io badges
 python scripts/prism_gain.py --roots repoA repoB    # Multi-workspace rollup scorecard
 python scripts/prism_gain.py --json                 # Machine-readable JSON export

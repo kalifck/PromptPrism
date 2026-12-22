@@ -22,6 +22,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,8 @@ import sqlite3
 import sys
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
+import webbrowser
 
 DEFAULT_DAYS = 7
 DEFAULT_WINDOW = 500_000
@@ -918,6 +920,178 @@ def reset_ledger(db_path: Path) -> int:
         conn.close()
 
 
+STANDALONE_MARKER = "<!-- __PRISM_STANDALONE_DATA__ -->"
+
+
+def _find_dashboard_template(root: Path) -> Path | None:
+    """Locate bundled dashboard.html across workspace, kit checkout, or global OpenCode install."""
+    env_override = os.environ.get("PRISM_TELEMETRY_HTML")
+    candidates: list[Path] = []
+    if env_override:
+        candidates.append(Path(env_override).expanduser())
+    root_abs = root.resolve()
+    candidates.extend(
+        [
+            root_abs / ".agents" / "plugins" / "prism-telemetry-ui" / "ui" / "dashboard.html",
+            root_abs / "plugins" / "prism-telemetry-ui" / "ui" / "dashboard.html",
+            Path(__file__).resolve().parent.parent / "plugins" / "prism-telemetry-ui" / "ui" / "dashboard.html",
+            Path.home() / ".config" / "opencode" / "plugins" / "prism-dashboard.html",
+        ]
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_db_paths(
+    *,
+    root: Path,
+    db: str | None = None,
+    roots: list[str] | None = None,
+) -> tuple[list[tuple[str, Path]], list[str], bool, str]:
+    if roots:
+        resolved = [str(Path(r).expanduser().resolve()) for r in roots if str(r).strip()]
+        db_paths = [(r, default_db_path(Path(r))) for r in resolved]
+        scope = f"Scope: {len(resolved)} workspace(s)"
+        return db_paths, resolved, True, scope
+    if db:
+        p = Path(db).expanduser().resolve()
+        return [(str(p), p)], [str(p.parent)], True, f"Scope: {p.as_posix()}"
+    r_abs = root.resolve()
+    return [(str(r_abs), default_db_path(r_abs))], [str(r_abs)], False, "Scope: workspace default (.blackbox/prism_metrics.db)"
+
+
+def render_dashboard_html(
+    metrics: dict[str, Any],
+    *,
+    root: Path,
+    active_roots: list[str] | None = None,
+    custom_roots: bool = False,
+    scope_label: str = "Scope: workspace default (.blackbox/prism_metrics.db)",
+    mode: str = "snapshot",
+    template_path: Path | None = None,
+) -> str:
+    """Inject live metrics + markdown into bundled dashboard.html for any browser/harness."""
+    tpl_path = template_path or _find_dashboard_template(root)
+    if tpl_path is None:
+        raise FileNotFoundError(
+            "dashboard.html not found; install via `prism_init.py --with-ui` or `install.ps1 -OpenCodeGlobal`"
+        )
+    html = tpl_path.read_text(encoding="utf-8")
+    payload = {
+        "mode": mode,
+        "metrics": metrics,
+        "markdown": render_markdown(metrics),
+        "default_root": str(root.resolve()),
+        "active_roots": active_roots or [str(root.resolve())],
+        "custom_roots": custom_roots,
+        "scope_label": scope_label,
+    }
+    safe_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    tag = f'<script id="prism-standalone-data" type="application/json">{safe_json}</script>'
+    if STANDALONE_MARKER in html:
+        return html.replace(STANDALONE_MARKER, tag, 1)
+    idx = html.rfind("</body>")
+    if idx != -1:
+        return html[:idx] + tag + "\n" + html[idx:]
+    return html + "\n" + tag
+
+
+def _make_dashboard_server(
+    default_root: Path,
+    *,
+    db: str | None = None,
+    default_days: int = DEFAULT_DAYS,
+    default_window: int = DEFAULT_WINDOW,
+    default_roots: list[str] | None = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    template_path: Path | None = None,
+) -> ThreadingHTTPServer:
+    """Create a localhost-only ThreadingHTTPServer serving live PromptPrism Telemetry UI."""
+    tpl = template_path or _find_dashboard_template(default_root)
+    if tpl is None:
+        raise FileNotFoundError(
+            "dashboard.html not found; install via `prism_init.py --with-ui` or `install.ps1 -OpenCodeGlobal`"
+        )
+
+    def _query_payload(qs: dict[str, list[str]]) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            d = int(qs.get("days", [str(default_days)])[0])
+        except ValueError:
+            d = default_days
+        try:
+            w = max(1, int(qs.get("window", [str(default_window)])[0]))
+        except ValueError:
+            w = default_window
+        raw_roots = qs.get("roots", [""])[0].strip()
+        req_roots = (
+            [s.strip() for s in raw_roots.replace("\n", ",").split(",") if s.strip()]
+            if raw_roots
+            else (default_roots or None)
+        )
+        db_paths, act_roots, custom, scope = _resolve_db_paths(
+            root=default_root, db=None if req_roots else db, roots=req_roots
+        )
+        m = compute_metrics(db_paths, days=d, window=w)
+        payload = {
+            "mode": "http",
+            "metrics": m,
+            "default_root": str(default_root.resolve()),
+            "active_roots": act_roots,
+            "custom_roots": custom,
+            "scope_label": scope,
+        }
+        return m, payload
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # Keep terminal output quiet.
+
+        def _send(self, code: int, ctype: str, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            try:
+                if parsed.path in ("/", "/index.html", "/dashboard.html"):
+                    m, p = _query_payload(qs)
+                    doc = render_dashboard_html(
+                        m,
+                        root=default_root,
+                        active_roots=p["active_roots"],
+                        custom_roots=p["custom_roots"],
+                        scope_label=p["scope_label"],
+                        mode="http",
+                        template_path=tpl,
+                    )
+                    self._send(200, "text/html; charset=utf-8", doc.encode("utf-8"))
+                elif parsed.path == "/api/metrics":
+                    _, p = _query_payload(qs)
+                    self._send(200, "application/json; charset=utf-8", json.dumps(p).encode("utf-8"))
+                elif parsed.path == "/api/markdown":
+                    m, _ = _query_payload(qs)
+                    body = json.dumps({"markdown": render_markdown(m)}).encode("utf-8")
+                    self._send(200, "application/json; charset=utf-8", body)
+                else:
+                    self._send(404, "application/json; charset=utf-8", b'{"error":"not found"}')
+            except Exception as exc:
+                err = json.dumps({"error": str(exc)}).encode("utf-8")
+                self._send(500, "application/json; charset=utf-8", err)
+
+    return ThreadingHTTPServer((host, port), _Handler)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prism_gain.py",
@@ -962,6 +1136,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output machine-readable JSON metrics.",
     )
     parser.add_argument(
+        "--html",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Write standalone HTML telemetry panel (default: .blackbox/telemetry_dashboard.html, or '-' for stdout).",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Generate .blackbox/telemetry_dashboard.html and open it in the browser.",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Start a live 127.0.0.1 telemetry dashboard server with live Refresh/filters (all harnesses).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Port for --serve on 127.0.0.1 (default: 0 = auto-assign free port).",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not auto-open browser when using --serve.",
+    )
+    parser.add_argument(
         "--reset",
         action="store_true",
         help="Clear all events from the target SQLite ledger (requires --yes).",
@@ -993,18 +1196,73 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Reset {target_db.as_posix()}: deleted {deleted} event(s).")
         return 0
 
-    if args.roots:
-        db_paths = [
-            (str(Path(r).resolve()), default_db_path(Path(r))) for r in args.roots
-        ]
-    elif args.db:
-        p = Path(args.db).resolve()
-        db_paths = [(str(p), p)]
-    else:
-        r = Path(args.root).resolve()
-        db_paths = [(str(r), default_db_path(r))]
+    root_abs = Path(args.root).resolve()
+    if args.serve:
+        try:
+            server = _make_dashboard_server(
+                root_abs,
+                db=args.db,
+                default_days=args.days,
+                default_window=args.window,
+                default_roots=args.roots,
+                port=args.port,
+            )
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        host, actual_port = server.server_address[:2]
+        url = f"http://{host}:{actual_port}/"
+        print(f"PromptPrism Telemetry Panel: {url} (Ctrl+C to stop)", flush=True)
+        if not args.no_open:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
 
+    db_paths, active_roots, custom_roots, scope_label = _resolve_db_paths(
+        root=root_abs, db=args.db, roots=args.roots
+    )
     metrics = compute_metrics(db_paths, days=args.days, window=args.window)
+
+    if args.html is not None or args.open:
+        try:
+            html = render_dashboard_html(
+                metrics,
+                root=root_abs,
+                active_roots=active_roots,
+                custom_roots=custom_roots,
+                scope_label=scope_label,
+                mode="snapshot",
+            )
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.html == "-":
+            sys.stdout.write(html)
+            return 0
+        out_path = (
+            Path(args.html).expanduser().resolve()
+            if args.html
+            else (root_abs / ".blackbox" / "telemetry_dashboard.html")
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(html, encoding="utf-8", newline="\n")
+        if args.open:
+            try:
+                webbrowser.open(out_path.as_uri())
+            except Exception:
+                pass
+            print(f"OPENED {out_path.as_posix()}")
+        else:
+            print(f"WROTE {out_path.as_posix()} ({len(html.encode('utf-8'))} bytes)")
+        return 0
 
     if args.json:
         print(json.dumps(metrics, indent=2))

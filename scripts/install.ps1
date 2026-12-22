@@ -91,6 +91,7 @@ if ($OpenCodeGlobal) {
     Install-PrismFile "agents\opencode\prism.md" (Join-Path $HOME ".config\opencode\agents\prism.md")
     Install-PrismFile "agents\opencode\scout-medic.md" (Join-Path $HOME ".config\opencode\agents\scout-medic.md")
     Install-PrismFile "agents\antigravity\skills\baton\SKILL.md" (Join-Path $HOME ".config\opencode\skills\baton\SKILL.md")
+    Install-PrismFile "plugins\prism-telemetry-ui\ui\dashboard.html" (Join-Path $HOME ".config\opencode\plugins\prism-dashboard.html")
 }
 
 if ($Cursor) {

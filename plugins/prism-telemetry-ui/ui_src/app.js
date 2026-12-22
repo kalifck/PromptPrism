@@ -16,6 +16,8 @@ const state = {
   defaultRoot: '',
   loading: false,
   canCallServer: true,
+  transport: 'mcp', // 'mcp' | 'http' | 'snapshot'
+  cachedMarkdown: '',
 };
 
 function fmtInt(n) {
@@ -290,10 +292,26 @@ function renderMetrics(payload) {
     qualBadge.textContent = 'RETRYING';
   }
   el('qualPass').textContent = `${fmtPct(q.pass_rate_pct, 1)} (${q.pass_runs}/${q.total_runs})`;
+  const cpuEl = el('qualCpu');
+  if (cpuEl) {
+    cpuEl.textContent = `${Number(q.verification_cpu_s || 0).toFixed(1)}s`;
+  }
+  const mttrEl = el('qualMttr');
+  if (mttrEl) {
+    if (q.repair_mttr_p50_s !== null && q.repair_mttr_p50_s !== undefined) {
+      const afk = Number(q.afk_paused_recoveries || 0);
+      mttrEl.textContent = `${Number(q.repair_mttr_p50_s).toFixed(1)}s / ${Number(q.repair_mttr_p80_s).toFixed(1)}s${afk > 0 ? ` (${afk} AFK)` : ''}`;
+    } else {
+      mttrEl.textContent = 'N/A (<3)';
+    }
+  }
   el('epOne').textContent = `1-shot: ${q.one_shot_recoveries}`;
   el('epMulti').textContent = `multi: ${q.multi_shot_recoveries}`;
   el('epOpen').textContent = `open: ${q.open_episodes}`;
 
+  if (typeof payload.markdown === 'string') {
+    state.cachedMarkdown = payload.markdown;
+  }
   if (payload.scope_label) {
     el('scopeNote').textContent = payload.scope_label;
   }
@@ -326,11 +344,31 @@ function setLoading(flag) {
 
 const app = new App({ name: 'PromptPrism Telemetry', version: '2.0.0' }, {});
 
+function buildHttpQuery(args) {
+  const qs = new URLSearchParams();
+  qs.set('days', String(args.days));
+  qs.set('window', String(args.window));
+  if (Array.isArray(args.roots) && args.roots.length > 0) {
+    qs.set('roots', args.roots.join(','));
+  }
+  return qs.toString();
+}
+
 async function fetchTelemetry() {
   if (!state.canCallServer || state.loading) return;
   setLoading(true);
   setBanner('', '');
   try {
+    if (state.transport === 'http') {
+      const resp = await fetch(`/api/metrics?${buildHttpQuery(currentQueryArgs())}`);
+      const data = await resp.json();
+      if (!resp.ok || data.error) {
+        setBanner('error', data.error || `HTTP ${resp.status}`);
+      } else {
+        renderMetrics(data);
+      }
+      return;
+    }
     const res = await app.callServerTool({
       name: 'fetch_prism_telemetry',
       arguments: currentQueryArgs(),
@@ -349,18 +387,27 @@ async function fetchTelemetry() {
 }
 
 async function exportMarkdown() {
-  if (!state.canCallServer) return;
   const btn = el('copyMdBtn');
   btn.disabled = true;
   try {
-    const res = await app.callServerTool({
-      name: 'export_prism_markdown',
-      arguments: currentQueryArgs(),
-    });
-    const md =
-      (res && res.structuredContent && res.structuredContent.markdown) ||
-      (res && res.content && res.content[0] && res.content[0].text) ||
-      '';
+    let md = '';
+    if (state.transport === 'snapshot') {
+      md = state.cachedMarkdown || '';
+    } else if (state.transport === 'http') {
+      const resp = await fetch(`/api/markdown?${buildHttpQuery(currentQueryArgs())}`);
+      const data = await resp.json();
+      md = (data && data.markdown) || '';
+    } else {
+      if (!state.canCallServer) return;
+      const res = await app.callServerTool({
+        name: 'export_prism_markdown',
+        arguments: currentQueryArgs(),
+      });
+      md =
+        (res && res.structuredContent && res.structuredContent.markdown) ||
+        (res && res.content && res.content[0] && res.content[0].text) ||
+        '';
+    }
     if (!md) {
       setBanner('error', 'No markdown output returned.');
       return;
@@ -384,7 +431,7 @@ async function exportMarkdown() {
   } catch (err) {
     setBanner('error', `Export failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    btn.disabled = false;
+    btn.disabled = state.transport === 'mcp' && !state.canCallServer;
   }
 }
 
@@ -433,7 +480,43 @@ el('closeMdBtn').addEventListener('click', () => {
   el('mdDrawer').className = 'md-drawer';
 });
 
+const themeBtn = el('themeToggleBtn');
+if (themeBtn) {
+  themeBtn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const isDark = cur ? cur === 'dark' : prefersDark;
+    const next = isDark ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+  });
+}
+
+function readStandaloneData() {
+  const node = document.getElementById('prism-standalone-data');
+  if (!node || !node.textContent) return null;
+  try {
+    return JSON.parse(node.textContent);
+  } catch {
+    return null;
+  }
+}
+
 async function boot() {
+  const standalone = readStandaloneData();
+  if (standalone && typeof standalone === 'object') {
+    const mode = standalone.mode === 'http' ? 'http' : 'snapshot';
+    state.transport = mode;
+    state.canCallServer = mode === 'http';
+    if (themeBtn) themeBtn.hidden = false;
+    el('refreshBtn').disabled = mode !== 'http';
+    el('daysSelect').disabled = mode !== 'http';
+    el('windowSelect').disabled = mode !== 'http';
+    el('rootsInput').disabled = mode !== 'http';
+    el('copyMdBtn').disabled = mode === 'snapshot' && !standalone.markdown;
+    renderMetrics(standalone);
+    return;
+  }
+
   try {
     await app.connect();
     applyContext(app.getHostContext());
@@ -446,8 +529,9 @@ async function boot() {
     state.canCallServer = false;
     el('refreshBtn').disabled = true;
     el('copyMdBtn').disabled = true;
+    if (themeBtn) themeBtn.hidden = false;
     el('metaPill').textContent = 'Standalone preview';
-    setBanner('info', 'Connect via Antigravity MCP App host to query live .blackbox/prism_metrics.db data.');
+    setBanner('info', 'Run `python scripts/prism_gain.py --serve` (or `--open`) for live local telemetry in any harness.');
   }
 }
 
