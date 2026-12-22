@@ -26,7 +26,7 @@ Use this procedure to checkpoint active session state into `.blackbox/BATON.md` 
    - `GIT_HEAD_SHA`: short SHA + clean/dirty tag.
    - `ACTIVE_OBJECTIVE`: 1–3 bullets describing the exact active goal and current phase.
    - `LOCKED_DECISIONS`: settled architecture, file locks, wire contracts, or constraints not to revisit.
-   - `GRAVEYARD`: failed approaches + concise root-cause reason so neither workers nor PromptPrism re-prescribe them.
+   - `GRAVEYARD`: failed approaches + concise root-cause reason so neither workers nor PromptPrism re-prescribe them. Once a scar has bitten twice or must outlive BATON pruning, graduate it in one command via `python scripts/repo_graph.py --graduate-adr "<title>" --why "..." --rule "..."` (auto-populates `touches:` from dirty git files).
    - `NEXT_VERIFY`: exact verification command (prefer `python scripts/bb_test.py ...`) to run immediately after re-hydration.
 5. **Verify Preservation:**
    - Re-read `.blackbox/BATON.md` and confirm `@HITL_OVERRIDE` matches the prior file verbatim and every machine section is populated.

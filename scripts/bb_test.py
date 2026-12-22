@@ -34,6 +34,7 @@ import time
 from typing import Any
 
 DEFAULT_MAX_LINES = 40
+ADAPTIVE_MAX_SLICE_LINES = 80
 DEFAULT_DIFF_CAP_BYTES = 12_000
 DEFAULT_DIFF_MAX_LINE_CHARS = 2_000
 STRIKE2_WINDOW_S = 1800.0
@@ -893,6 +894,116 @@ def _build_strike2_lines(traceback_text: str) -> list[str]:
     return ["Auto-slice (strike 2):", *body]
 
 
+def _recommended_slice_lines(traceback_text: str) -> int:
+    """Keep DEFAULT_MAX_LINES (40) for normal failures; auto-bump up to 80 for deep tracebacks."""
+    tb_lines = len(traceback_text.splitlines())
+    if tb_lines <= DEFAULT_MAX_LINES:
+        return DEFAULT_MAX_LINES
+    return min(ADAPTIVE_MAX_SLICE_LINES, ((tb_lines + 9) // 10) * 10)
+
+
+def _git_changed_files(root: Path, *, base_ref: str | None = None) -> list[str]:
+    """Return repo-relative changed/untracked files from git status (+ optional base_ref diff)."""
+    changed: set[str] = set()
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, shell=False,
+        )
+        if st.returncode == 0:
+            for line in st.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                raw = line[3:].strip()
+                if " -> " in raw:
+                    raw = raw.split(" -> ", 1)[1].strip()
+                raw = raw.strip('"').replace("\\", "/")
+                if raw:
+                    changed.add(raw)
+        if base_ref:
+            df = subprocess.run(
+                ["git", "-C", str(root), "diff", "--name-only", base_ref],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, shell=False,
+            )
+            if df.returncode == 0:
+                for line in df.stdout.splitlines():
+                    raw = line.strip().replace("\\", "/")
+                    if raw:
+                        changed.add(raw)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted(changed)
+
+
+def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[list[str], list[str]]:
+    """Map git-changed files through repo_graph reverse-deps (+ filename refs) to impacted tests."""
+    changed = _git_changed_files(root, base_ref=base_ref)
+    if not changed:
+        return [], []
+
+    def is_test(rel: str) -> bool:
+        name = Path(rel).name
+        return rel.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import repo_graph  # type: ignore[import-not-found]
+
+    graph = repo_graph.RepoGraph(root=root, use_cache=True)
+    graph.build()
+
+    impacted: set[str] = set()
+    all_tests = [f for f in sorted(graph.files) if is_test(f) and (root / f).is_file()]
+    test_texts: dict[str, str] | None = None
+
+    for ch in changed:
+        if is_test(ch) and (root / ch).is_file():
+            impacted.add(ch)
+            continue
+        # 2-hop reverse-dependency BFS across AST/multilang edges + couplings.json
+        frontier = {ch}
+        seen = {ch}
+        found_for_ch: set[str] = set()
+        for _ in range(2):
+            nxt: set[str] = set()
+            for node in frontier:
+                for caller in graph.imported_by.get(node, ()):
+                    if caller not in seen:
+                        seen.add(caller)
+                        nxt.add(caller)
+                for edge in graph.couplings:
+                    if edge["source"] == node and edge["target"] not in seen:
+                        seen.add(edge["target"])
+                        nxt.add(edge["target"])
+                    elif edge["target"] == node and edge["source"] not in seen:
+                        seen.add(edge["source"])
+                        nxt.add(edge["source"])
+            for cand in nxt:
+                if is_test(cand) and (root / cand).is_file():
+                    found_for_ch.add(cand)
+            frontier = nxt
+
+        # Also catch tests referencing non-imported scripts/templates/assets by filename or stem.
+        if not found_for_ch and all_tests:
+            if test_texts is None:
+                test_texts = {}
+                for tf in all_tests:
+                    try:
+                        test_texts[tf] = (root / tf).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        test_texts[tf] = ""
+            fname = Path(ch).name
+            stem = Path(ch).stem
+            needles = [fname] + ([stem] if len(stem) >= 4 and stem not in ("__init__", "main", "index", "utils") else [])
+            for tf, body in test_texts.items():
+                if any(n in body for n in needles):
+                    found_for_ch.add(tf)
+        impacted.update(found_for_ch)
+
+    return changed, sorted(impacted)
+
+
 def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
     fail_path = root.resolve() / ".blackbox" / "latest_fail.json"
     if not fail_path.is_file():
@@ -1171,10 +1282,11 @@ def run_blackbox(
     else:
         header = f"NO PASS [{resolved_kind} | {parsed['failed_count']} failed | {elapsed:.2f}s]"
 
+    rec_lines = _recommended_slice_lines(str(first.get("traceback", "")))
     out_lines = [
         header,
         f"First fail: {test_id} -> {err} (@ {loc})",
-        f"Slice: python scripts/bb_test.py --show 1 --max-lines {DEFAULT_MAX_LINES}",
+        f"Slice: python scripts/bb_test.py --show 1 --max-lines {rec_lines}",
     ]
 
     strike2_meta: dict[str, Any] | None = None
@@ -1219,6 +1331,8 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         "diff_cap": None,
         "show": None,
         "max_lines": DEFAULT_MAX_LINES,
+        "changed": False,
+        "changed_base": None,
         "extra_args": [],
         "help": False,
     }
@@ -1287,6 +1401,22 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             opts["diff_cap"] = cap_val
             i += 1
             continue
+        if tok == "--changed":
+            opts["changed"] = True
+            i += 1
+            continue
+        if tok == "--changed-base":
+            if i + 1 >= len(argv):
+                raise ValueError("--changed-base requires a git ref (e.g. HEAD~1)")
+            opts["changed"] = True
+            opts["changed_base"] = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--changed-base="):
+            opts["changed"] = True
+            opts["changed_base"] = tok.split("=", 1)[1]
+            i += 1
+            continue
         if tok == "--show":
             if i + 1 >= len(argv):
                 raise ValueError("--show requires a 1-based index or ID substring")
@@ -1318,6 +1448,7 @@ def _usage() -> str:
         "Usage:\n"
         f'  python scripts/bb_test.py [--root <dir>] [--kind {kinds}] [--profile <name>] '
         '[--cmd "<command>"] [--diff-cap <bytes>] [extra_args...]\n'
+        '  python scripts/bb_test.py [--root <dir>] --changed [--changed-base <ref>] [pytest_args...]\n'
         '  python scripts/bb_test.py [--root <dir>] --show "<index_or_substring>" [--max-lines 40]\n'
     )
 
@@ -1347,11 +1478,23 @@ def main(argv: list[str] | None = None) -> int:
     if opts["show"] is not None:
         return show_failure_slice(opts["root"], opts["show"], opts["max_lines"])
 
+    extra_args = list(opts["extra_args"])
+    if opts["changed"]:
+        t_ch = time.monotonic()
+        changed_files, impacted_tests = _select_changed_tests(
+            opts["root"].resolve(), base_ref=opts["changed_base"]
+        )
+        if not impacted_tests:
+            el = time.monotonic() - t_ch
+            print(f"PASS [changed | 0 impacted tests ({len(changed_files)} changed) | {el:.2f}s]")
+            return 0
+        extra_args = [*impacted_tests, *extra_args]
+
     try:
         return run_blackbox(
             opts["root"],
             opts["cmd"],
-            opts["extra_args"],
+            extra_args,
             kind=opts["kind"],
             profile=opts["profile"],
             diff_cap=opts["diff_cap"],

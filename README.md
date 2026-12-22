@@ -28,8 +28,8 @@ Most "prompt enhancers" rewrite your message with fluffy buzzwords (*"write clea
 | Component | Path | Purpose |
 |---|---|---|
 | **`@prompt-prism` v2** | `agents/antigravity/agents/prompt-prism.md` | Persona-free Reality Compiler & Falsification Ratchet (`inheritMcp: false` default, 3-tier memory load, AST `--impact`/`--lock-check`, side-effect-free scratch policy, Turn 2+ `git status`/`git diff --stat` disk-delta sensor, mechanical `0. PRISM ACK`, Hand-in-Hand HITL Smoke Handoff) |
-| **AST Blast-Radius, Contracts & ADRs** | `scripts/repo_graph.py` | Pure stdlib `ast` + `mtime`-cached graph (`.blackbox/graph_cache.json`), regex fallback on mid-edit `SyntaxError`, `> 8` leaf fan-out collapse, executable `.agents/couplings.json` (`--verify-couplings`), gated `docs/adr/` pointers inside `--impact`, read-only `--outline`, `--lock-check`, `--write-map` (`< 12 KB`) |
-| **Silent-Pass Multi-Kind Runner** | `scripts/bb_test.py` | Multi-kind blackbox wrapper (`--kind test\|typecheck\|lint\|build\|diff\|3d\|cmd` + `.agents/bb_test.json` profiles); archives full logs in `.blackbox/latest_raw.log` + indexed `.blackbox/latest_fail.json`; 1-line `PASS [...]` / `<= 3`-line `NO PASS`, shell-safe `--show 1`, Strike-2 auto-slice, smart diff collapse |
+| **AST Blast-Radius, Contracts & ADRs** | `scripts/repo_graph.py` | Pure stdlib Python `ast` + zero-dep JS/TS, C/C++ & Rust edge scanner with `mtime` cache (`.blackbox/graph_cache.json`), regex fallback on `SyntaxError`, `> 8` leaf fan-out collapse, executable `.agents/couplings.json` (`--verify-couplings`), gated `docs/adr/` + 1-command `--graduate-adr`, read-only `--outline`, `--lock-check`, `--write-map` (`< 12 KB`) |
+| **Silent-Pass Multi-Kind Runner** | `scripts/bb_test.py` | Multi-kind blackbox wrapper (`--kind test\|typecheck\|lint\|build\|diff\|3d\|cmd` + `.agents/bb_test.json` profiles + `--changed` blast-radius test selection); archives full logs in `.blackbox/latest_raw.log` + indexed `.blackbox/latest_fail.json`; 1-line `PASS [...]` / `<= 3`-line `NO PASS`, shell-safe `--show 1`, adaptive `--max-lines` hints, Strike-2 auto-slice, smart diff collapse |
 | **3D / G-Code Oracle *(opt-in)*** | `scripts/bb_3d.py` | Pure-stdlib pre-digester & physics oracle (`--with-3d`) for `.gcode` (incl. `G2/G3` arcs, pre-layer-0 primes, comment-free FullControl Z-bands & `dE/dL` percentiles), binary/ASCII `.stl`, and ISO-10303-21 `.step`: `<= 250`-tok `--summary`, stateful `--slice` (`STATE_IN`/`STATE_OUT`), `--check` (`BLOB`/`PLUNGE`/`CONE`/`OPEN_MESH`/`NAN`) |
 | **Context ROI & Recall Telemetry** | `scripts/prism_gain.py` | Silent SQLite WAL ledger (`.blackbox/prism_metrics.db`, `PRISM_METRICS=0` opt-out) tracking per-kind net stdout compression, slice-capped 1-hop AST offload, `deep_recall` health, episode 1-shot recovery, and dual 500k window runway (`--markdown` / `--json` / `--roots`) |
 | **Telemetry UI MCP App *(opt-in)*** | `plugins/prism-telemetry-ui/` | Optional local Antigravity MCP App (`--with-ui`) providing an `aux_pane` side-panel and `global` full-page dark/light dashboard over `prism_gain.py --json`; UI helpers use `_meta.ui.visibility: ["app"]` (0 schema bloat by default) |
@@ -143,8 +143,12 @@ python scripts/repo_graph.py --lock-check services/billing.py -- services/shippi
 python scripts/repo_graph.py --write-map
 
 # 4. Run tests through the silent-pass blackbox wrapper (1-line PASS / <= 3-line NO PASS)
-python scripts/bb_test.py
-python scripts/bb_test.py --show "test_name_substring" --max-lines 40
+python scripts/bb_test.py --changed                 # Fast inner-loop: only tests in git blast radius
+python scripts/bb_test.py                           # Full suite sign-off
+python scripts/bb_test.py --show 1 --max-lines 40
+
+# 4b. Graduate a repeated BATON GRAVEYARD scar into a gated <= 15-line ADR (auto-fills touches:)
+python scripts/repo_graph.py --graduate-adr "Float32 stride is 8" --why "..." --rule "..."
 
 # 5. Inspect Context ROI & Recall Telemetry (human/README analytics; silent WAL ledger)
 python scripts/prism_gain.py --days 7 --window 500000

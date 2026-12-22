@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -683,3 +684,74 @@ def test_kind_diff_collapses_prebundled_dashboard_html_to_one_line(tmp_path: Pat
     res = bb_test.process_diff_output("\n".join(big_html) + "\n", diff_cap=10_000_000)
     assert res["collapsed_count"] == 1
     assert res["emitted"].startswith("[COLLAPSED #1] web/app.html (")
+
+
+def test_adaptive_slice_hint_bumps_cap_only_on_deep_tracebacks(tmp_path: Path) -> None:
+    # Build a failing test with a > 45-line traceback (deep nested call chain)
+    frames = []
+    for idx in range(18):
+        body = f"return f{idx + 1}()" if idx < 17 else "assert {'a': 1, 'b': 2} == {'a': 1, 'b': 99}"
+        frames.append(f"def f{idx}():\n    {body}\n")
+    frames.append("def test_deep_diff():\n    f0()\n")
+    (tmp_path / "test_deep.py").write_text("\n".join(frames), encoding="utf-8")
+
+    proc = _run_bb(tmp_path, "test_deep.py", "--tb=long")
+    assert proc.returncode == 1
+    lines = proc.stdout.strip().splitlines()
+    assert len(lines) == 3
+    m = re.search(r"--show 1 --max-lines (\d+)$", lines[2])
+    assert m is not None, lines[2]
+    suggested = int(m.group(1))
+    assert 40 < suggested <= 80, lines[2]
+
+    # Unit check on helper bounds
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import bb_test  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+    assert bb_test._recommended_slice_lines("a\n" * 12) == 40
+    assert bb_test._recommended_slice_lines("a\n" * 40) == 40
+    assert bb_test._recommended_slice_lines("a\n" * 52) == 60
+    assert bb_test._recommended_slice_lines("a\n" * 200) == 80
+
+
+def test_changed_blast_radius_selects_only_impacted_tests(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "alpha.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "pkg" / "beta.py").write_text("def val():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "templates" / "widget.txt").write_text("v1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_alpha.py").write_text(
+        "from pkg.alpha import val\n\ndef test_a():\n    assert val() == 1\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_beta.py").write_text(
+        "from pkg.beta import val\n\ndef test_b():\n    assert val() == 2\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "test_widget.py").write_text(
+        "from pathlib import Path\n\ndef test_w():\n    assert Path('templates/widget.txt').exists()\n",
+        encoding="utf-8",
+    )
+
+    git = ["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.autocrlf=false"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run(git + args, cwd=tmp_path, check=True, capture_output=True)
+
+    # Clean tree -> 0 impacted tests no-op
+    clean = _run_bb(tmp_path, "--changed")
+    assert clean.returncode == 0
+    assert clean.stdout.strip().startswith("PASS [changed | 0 impacted tests (0 changed)")
+
+    # Touch pkg/alpha.py -> runs ONLY tests/test_alpha.py (1 passed, skips beta & widget)
+    (tmp_path / "pkg" / "alpha.py").write_text("def val():\n    return 1  # edited\n", encoding="utf-8")
+    hit_a = _run_bb(tmp_path, "--changed")
+    assert hit_a.returncode == 0, hit_a.stdout + hit_a.stderr
+    assert "1 passed" in hit_a.stdout, hit_a.stdout
+
+    # Also touch non-imported template referenced by filename in test_widget.py -> 2 passed
+    (tmp_path / "templates" / "widget.txt").write_text("v2\n", encoding="utf-8")
+    hit_aw = _run_bb(tmp_path, "--changed")
+    assert hit_aw.returncode == 0, hit_aw.stdout + hit_aw.stderr
+    assert "2 passed" in hit_aw.stdout, hit_aw.stdout

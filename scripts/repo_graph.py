@@ -35,7 +35,7 @@ import sys
 import time
 from typing import Any
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 FANOUT_COLLAPSE_THRESHOLD = 8  # Strictly > 8 (i.e. 9+ modules)
 MAX_IMPACT_LINES = 34
 MAX_MAP_BYTES = 11_800  # Strictly < 12,000 bytes (platform hard ceiling: 24,000)
@@ -46,6 +46,12 @@ ADR_MAX_SHOWN = 2
 OUTLINE_MIN_LINES = 400
 OUTLINE_MAX_ENTRIES = 120
 MAX_COUPLING_ERRORS = 10
+
+JS_TS_EXTS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
+C_CPP_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"})
+RUST_EXTS = frozenset({".rs"})
+SOURCE_EXTS = frozenset({".py"}) | JS_TS_EXTS | C_CPP_EXTS | RUST_EXTS
+JS_TS_TRY_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 
 SKIP_DIRS = frozenset(
     {
@@ -91,6 +97,102 @@ RE_FROM_IMPORT = re.compile(
 )
 RE_CLASS = re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\))?\s*:")
 RE_DEF = re.compile(r"^([ \t]*)(async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+
+RE_JS_IMPORT = re.compile(
+    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+RE_JS_SYM = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?"
+    r"(function|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)"
+)
+RE_C_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+RE_C_SYM = re.compile(
+    r"^\s*(?:template\s*<[^>]*>\s*)?(?:(struct|class|enum|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?:static\s+|inline\s+|extern\s+|virtual\s+|constexpr\s+)*"
+    r"[A-Za-z_][A-Za-z0-9_:<>*&\s]{1,40}\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:\{|;))"
+)
+RE_RS_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+RE_RS_USE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+((?:crate|super|self)(?:::[A-Za-z_][A-Za-z0-9_]*)+)")
+RE_RS_SYM = re.compile(
+    r"^\s*(pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+)?(fn|struct|enum|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
+    """Zero-dep stdlib regex import & symbol extractor for JS/TS, C/C++, and Rust."""
+    ext = Path(rel_posix).suffix.lower()
+    raw_imports: list[str] = []
+    symbols: list[dict[str, Any]] = []
+    seen_syms: set[str] = set()
+    lines = source.splitlines()
+
+    if ext in JS_TS_EXTS:
+        for m in RE_JS_IMPORT.finditer(source):
+            spec = (m.group(1) or m.group(2) or "").strip()
+            if spec and spec not in raw_imports:
+                raw_imports.append(spec)
+        for ln, line in enumerate(lines, 1):
+            if line.startswith((" ", "\t")):
+                continue
+            m = RE_JS_SYM.match(line)
+            if m and m.group(2) not in seen_syms:
+                seen_syms.add(m.group(2))
+                symbols.append({
+                    "name": m.group(2), "kind": m.group(1),
+                    "signature": line.strip()[:96].rstrip("{").strip(),
+                    "lineno": ln, "public": line.lstrip().startswith("export") or m.group(1) in ("function", "class"),
+                })
+    elif ext in C_CPP_EXTS:
+        for ln, line in enumerate(lines, 1):
+            mi = RE_C_INCLUDE.match(line)
+            if mi:
+                inc = mi.group(1).strip()
+                if inc and inc not in raw_imports:
+                    raw_imports.append(inc)
+                continue
+            if line.startswith((" ", "\t", "#", "//", "/*")):
+                continue
+            ms = RE_C_SYM.match(line)
+            if ms:
+                name = ms.group(2) or ms.group(3)
+                kind = ms.group(1) or "fn"
+                if name and name not in ("if", "for", "while", "switch", "return") and name not in seen_syms:
+                    seen_syms.add(name)
+                    symbols.append({
+                        "name": name, "kind": kind,
+                        "signature": line.strip()[:96].rstrip("{").strip(),
+                        "lineno": ln, "public": not name.startswith("_"),
+                    })
+    elif ext in RUST_EXTS:
+        for ln, line in enumerate(lines, 1):
+            mm = RE_RS_MOD.match(line)
+            if mm:
+                raw_imports.append(f"mod:{mm.group(1)}")
+                continue
+            mu = RE_RS_USE.match(line)
+            if mu:
+                raw_imports.append(f"use:{mu.group(1)}")
+                continue
+            if line.startswith((" ", "\t", "//")):
+                continue
+            ms = RE_RS_SYM.match(line)
+            if ms and ms.group(3) not in seen_syms:
+                seen_syms.add(ms.group(3))
+                symbols.append({
+                    "name": ms.group(3), "kind": ms.group(2),
+                    "signature": line.strip()[:96].rstrip("{").strip(),
+                    "lineno": ln, "public": bool(ms.group(1)),
+                })
+
+    return {
+        "parse_mode": "regex_lang",
+        "syntax_error": None,
+        "imports": [],
+        "from_imports": [],
+        "raw_imports": raw_imports,
+        "symbols": symbols,
+        "base_classes": [],
+    }
 
 
 def _norm_rel(path_str: str, root: Path) -> str:
@@ -392,7 +494,7 @@ class RepoGraph:
                 cached is not None
                 and cached.get("mtime_ns") == mtime_ns
                 and cached.get("size") == size
-                and cached.get("parse_mode") == "ast"
+                and cached.get("parse_mode") in ("ast", "regex_lang")
             ):
                 self.files[rel_posix] = cached
                 continue
@@ -402,12 +504,15 @@ class RepoGraph:
             except OSError:
                 continue
 
-            try:
-                parsed = _parse_with_ast(source, rel_posix)
-            except SyntaxError as exc:
-                err_msg = f"SyntaxError line {exc.lineno or '?'}: {exc.msg}"
-                parsed = _parse_with_regex_fallback(source, err_msg, cached)
-                self.warnings.append(f"{rel_posix}: regex fallback ({err_msg})")
+            if rel_posix.endswith(".py"):
+                try:
+                    parsed = _parse_with_ast(source, rel_posix)
+                except SyntaxError as exc:
+                    err_msg = f"SyntaxError line {exc.lineno or '?'}: {exc.msg}"
+                    parsed = _parse_with_regex_fallback(source, err_msg, cached)
+                    self.warnings.append(f"{rel_posix}: regex fallback ({err_msg})")
+            else:
+                parsed = _parse_non_python(source, rel_posix)
 
             parsed["mtime_ns"] = mtime_ns
             parsed["size"] = size
@@ -440,8 +545,9 @@ class RepoGraph:
             if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
                 return None
 
+            patterns = [f"*{ext}" for ext in sorted(SOURCE_EXTS)]
             proc = subprocess.run(
-                ["git", "-C", str(self.root), "ls-files", "-z", "--", "*.py"],
+                ["git", "-C", str(self.root), "ls-files", "-z", "--", *patterns],
                 capture_output=True,
                 timeout=10,
                 shell=False,
@@ -479,7 +585,7 @@ class RepoGraph:
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = sorted(d for d in dirnames if not _is_excluded_dir(d))
             for fname in sorted(filenames):
-                if not fname.endswith(".py"):
+                if Path(fname).suffix.lower() not in SOURCE_EXTS:
                     continue
                 full = Path(dirpath) / fname
                 try:
@@ -534,12 +640,83 @@ class RepoGraph:
             return []
         return pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
 
+    def _resolve_non_python_import(self, rel_posix: str, spec: str) -> str | None:
+        """Resolve JS/TS, C/C++, or Rust local import specifiers against indexed repo files."""
+        ext = Path(rel_posix).suffix.lower()
+        parent = Path(rel_posix).parent
+
+        def norm(p: Path) -> str:
+            return os.path.normpath(p.as_posix()).replace("\\", "/").lstrip("./")
+
+        if ext in JS_TS_EXTS:
+            bases: list[str] = []
+            if spec.startswith((".", "/")):
+                bases.append(norm(parent / spec) if spec.startswith(".") else spec.lstrip("/"))
+            elif spec.startswith("@/"):
+                bases.append(norm(Path("src") / spec[2:]))
+                bases.append(spec[2:])
+            else:
+                return None
+            for base in bases:
+                if base in self.files:
+                    return base
+                for try_ext in JS_TS_TRY_EXTS:
+                    if f"{base}{try_ext}" in self.files:
+                        return f"{base}{try_ext}"
+                    if f"{base}/index{try_ext}" in self.files:
+                        return f"{base}/index{try_ext}"
+            return None
+
+        if ext in C_CPP_EXTS:
+            for base in (norm(parent / spec), norm(Path(spec)), norm(Path("include") / spec), norm(Path("src") / spec)):
+                if base in self.files:
+                    return base
+            bname = Path(spec).name
+            hits = [f for f in self.files if Path(f).name == bname]
+            return hits[0] if len(hits) == 1 else None
+
+        if ext in RUST_EXTS:
+            stem = Path(rel_posix).stem
+            mod_dir = parent if stem in ("lib", "main", "mod") else parent / stem
+            if spec.startswith("mod:"):
+                name = spec[4:]
+                for cand in (norm(mod_dir / f"{name}.rs"), norm(mod_dir / name / "mod.rs")):
+                    if cand in self.files:
+                        return cand
+                return None
+            if spec.startswith("use:"):
+                parts = spec[4:].split("::")
+                head, rest = parts[0], parts[1:]
+                if not rest:
+                    return None
+                if head == "crate":
+                    # Find nearest crate src/ root containing rel_posix
+                    p_parts = Path(rel_posix).parts
+                    src_root = Path(*p_parts[: p_parts.index("src") + 1]) if "src" in p_parts else Path(".")
+                    base = src_root
+                elif head == "super":
+                    base = parent.parent if parent != Path(".") else Path(".")
+                else:  # self
+                    base = mod_dir
+                for end in range(len(rest), 0, -1):
+                    sub = base.joinpath(*rest[:end])
+                    for cand in (norm(sub.with_suffix(".rs")), norm(sub / "mod.rs")):
+                        if cand in self.files:
+                            return cand
+        return None
+
     def _build_edges(self) -> None:
         for rel_posix in self.files:
             for mod in _module_names_for_file(rel_posix):
                 self.module_to_file.setdefault(mod, rel_posix)
 
         for rel_posix, entry in self.files.items():
+            for raw_spec in entry.get("raw_imports", []):
+                target = self._resolve_non_python_import(rel_posix, raw_spec)
+                if target and target != rel_posix:
+                    self.imports_map[rel_posix].add(target)
+                    self.imported_by[target].add(rel_posix)
+
             for imp in entry.get("imports", []):
                 target = self._resolve_module(imp)
                 if target and target != rel_posix:
@@ -1371,6 +1548,72 @@ def render_outline(root: Path, file_arg: str) -> tuple[str, int]:
     return "\n".join([header, *entries]), 0
 
 
+def _git_dirty_files(root: Path) -> list[str]:
+    """Return sorted repo-relative dirty/staged/untracked files from git status, or []."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, shell=False,
+        )
+        if proc.returncode != 0:
+            return []
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out: list[str] = []
+    for line in proc.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.split(" -> ", 1)[1].strip()
+        raw = raw.strip('"').replace("\\", "/")
+        if raw and not raw.startswith("docs/adr/"):
+            out.append(raw)
+    return sorted(set(out))
+
+
+def graduate_adr(
+    root: Path,
+    title: str,
+    *,
+    why: str = "",
+    rule: str = "",
+    touches: list[str] | None = None,
+) -> tuple[str, int]:
+    """Create a <= 15-line active gated ADR in docs/adr/NNNN-slug.md (auto-detects touches from git)."""
+    clean_title = " ".join(title.strip().split())
+    if not clean_title:
+        return "ADR ERROR: --graduate-adr requires a non-empty title", 2
+    adr_dir = root / "docs" / "adr"
+    adr_dir.mkdir(parents=True, exist_ok=True)
+    nums = [
+        int(m.group(1))
+        for p in adr_dir.glob("*.md")
+        for m in [re.match(r"^(\d+)-", p.name)]
+        if m
+    ]
+    seq = max(nums, default=0) + 1
+    slug = re.sub(r"[^a-z0-9]+", "-", clean_title.lower()).strip("-")[:48] or "decision"
+    globs = [g.strip().replace("\\", "/") for g in (touches or []) if g.strip()]
+    if not globs:
+        globs = _git_dirty_files(root)[:8] or ["**"]
+    why_line = " ".join(why.strip().split()) or "Graduated from BATON GRAVEYARD."
+    rule_line = " ".join(rule.strip().split()) or clean_title
+    lines = [
+        "---",
+        "status: active",
+        f"touches: [{', '.join(globs)}]",
+        f"title: {clean_title}",
+        "---",
+        f"Why: {why_line}",
+        f"Rule: {rule_line}",
+    ]
+    dest = adr_dir / f"{seq:04d}-{slug}.md"
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    rel = dest.relative_to(root).as_posix()
+    return f"CREATED {rel} ({len(lines)} lines | touches: {', '.join(globs)})", 0
+
+
 def _parse_cli(argv: list[str]) -> dict[str, Any]:
     """Parse CLI arguments including `--lock-check <A...> -- <B...>` reliably."""
     opts: dict[str, Any] = {
@@ -1381,6 +1624,10 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         "write_map": False,
         "verify_couplings": False,
         "outline": None,
+        "graduate_adr": None,
+        "why": "",
+        "rule": "",
+        "touches": None,
         "help": False,
     }
     i = 0
@@ -1411,6 +1658,19 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             if i + 1 >= len(argv):
                 raise ValueError("--outline requires a file path")
             opts["outline"] = argv[i + 1]
+            i += 2
+            continue
+        if tok == "--graduate-adr":
+            if i + 1 >= len(argv):
+                raise ValueError("--graduate-adr requires a title")
+            opts["graduate_adr"] = argv[i + 1]
+            i += 2
+            continue
+        if tok in ("--why", "--rule", "--touches"):
+            if i + 1 >= len(argv):
+                raise ValueError(f"{tok} requires a value")
+            val = argv[i + 1]
+            opts[tok[2:]] = [g.strip() for g in val.split(",") if g.strip()] if tok == "--touches" else val
             i += 2
             continue
         if tok == "--impact":
@@ -1455,6 +1715,7 @@ def _usage() -> str:
         "  python scripts/repo_graph.py [--root <dir>] --write-map\n"
         "  python scripts/repo_graph.py [--root <dir>] --verify-couplings   # run couplings.json asserts\n"
         "  python scripts/repo_graph.py [--root <dir>] --outline <file>     # read-only outline (> 400 lines)\n"
+        "  python scripts/repo_graph.py [--root <dir>] --graduate-adr <title> [--why ...] [--rule ...] [--touches a,b]\n"
     )
 
 
@@ -1478,7 +1739,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}\n{_usage()}", file=sys.stderr)
         return 2
 
-    aux = opts["verify_couplings"] or opts["outline"]
+    aux = opts["verify_couplings"] or opts["outline"] or opts["graduate_adr"]
     if opts["help"] or not (opts["impact"] or opts["lock_check"] or opts["write_map"] or aux):
         print(_usage().rstrip())
         return 0 if opts["help"] else 2
@@ -1491,6 +1752,16 @@ def main(argv: list[str] | None = None) -> int:
         aux_results.append(render_outline(aux_root, opts["outline"]))
     if opts["verify_couplings"]:
         aux_results.append(verify_couplings(aux_root))
+    if opts["graduate_adr"]:
+        aux_results.append(
+            graduate_adr(
+                aux_root,
+                opts["graduate_adr"],
+                why=opts["why"],
+                rule=opts["rule"],
+                touches=opts["touches"],
+            )
+        )
     for out, code in aux_results:
         print(out)
         aux_rc = max(aux_rc, code)

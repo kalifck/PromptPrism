@@ -418,3 +418,55 @@ def test_outline_python_and_js(tmp_path: Path) -> None:
         assert needle in out_js
     assert "if (ctx)" not in out_js and "const local" not in out_js and "ctx.draw" not in out_js
     assert len(out_js.encode()) < 0.25 * (tmp_path / "app.js").stat().st_size
+
+
+def test_multilang_js_ts_cpp_rust_impact_and_lock_check(tmp_path: Path) -> None:
+    # JS / TS
+    _write(tmp_path / "src" / "lib" / "math.ts", "export function clamp(x: number): number { return x; }\n")
+    _write(tmp_path / "src" / "ui" / "chart.tsx", "import { clamp } from '../lib/math';\nexport function Chart() { return clamp(1); }\n")
+    _write(tmp_path / "src" / "ui" / "gauge.tsx", "import { clamp } from '@/lib/math';\nexport const Gauge = () => clamp(2);\n")
+    # C / C++
+    _write(tmp_path / "include" / "vec.h", "struct Vec3 { float x, y, z; };\n")
+    _write(tmp_path / "src" / "mesh.cpp", '#include "vec.h"\nvoid packMesh(Vec3 v) {}\n')
+    # Rust
+    _write(tmp_path / "crates" / "sim" / "src" / "kernel.rs", "pub fn step(dt: f32) -> f32 { dt }\n")
+    _write(tmp_path / "crates" / "sim" / "src" / "lib.rs", "pub mod kernel;\nuse crate::kernel::step;\npub fn run() -> f32 { step(0.1) }\n")
+
+    ts_imp = _run_graph(tmp_path, "--impact", "src/lib/math.ts")
+    assert ts_imp.returncode == 0, ts_imp.stderr
+    assert "src/ui/chart.tsx" in ts_imp.stdout and "src/ui/gauge.tsx" in ts_imp.stdout
+    assert "clamp" in ts_imp.stdout
+
+    lock = _run_graph(tmp_path, "--lock-check", "src/ui/chart.tsx", "--", "src/ui/gauge.tsx")
+    assert lock.returncode == 0
+    assert "src/lib/math.ts" in lock.stdout and "WRITE: W1 | READ-ONLY: W2" in lock.stdout
+
+    cpp_imp = _run_graph(tmp_path, "--impact", "include/vec.h")
+    assert cpp_imp.returncode == 0 and "src/mesh.cpp" in cpp_imp.stdout
+
+    rs_imp = _run_graph(tmp_path, "--impact", "crates/sim/src/kernel.rs")
+    assert rs_imp.returncode == 0 and "crates/sim/src/lib.rs" in rs_imp.stdout
+
+
+def test_graduate_adr_creates_gated_adr_surfaced_by_impact(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    p1 = _run_graph(
+        repo,
+        "--graduate-adr", "Float32 stride is 8",
+        "--why", "float64 doubled VRAM in Wave 2",
+        "--rule", "Keep STRIDE_FLOATS=8 across core and web",
+        "--touches", "core/*.py,web/types.ts",
+    )
+    assert p1.returncode == 0, p1.stderr
+    assert "CREATED docs/adr/0001-float32-stride-is-8.md" in p1.stdout
+    adr1 = repo / "docs" / "adr" / "0001-float32-stride-is-8.md"
+    assert adr1.is_file() and len(adr1.read_text(encoding="utf-8").splitlines()) <= 15
+
+    # Immediately surfaced by --impact on matching file, silent on non-matching
+    imp = _run_graph(repo, "--impact", "core/schema.py").stdout
+    assert "ADR: docs/adr/0001-float32-stride-is-8.md \u2014 Float32 stride is 8 (active)" in imp
+    assert "ADR:" not in _run_graph(repo, "--impact", "services/standalone.py").stdout
+
+    # Auto-increments sequence number to 0002
+    p2 = _run_graph(repo, "--graduate-adr", "Second scar", "--touches", "services/*")
+    assert p2.returncode == 0 and "CREATED docs/adr/0002-second-scar.md" in p2.stdout
