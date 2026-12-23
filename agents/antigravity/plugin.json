@@ -1,12 +1,12 @@
 {
   "name": "prompt-prism",
   "displayName": "PromptPrism",
-  "description": "PromptPrism v2: Read-only Codebase-Grounded Reality Compiler & Falsification Ratchet with AST blast-radius/lock checks, silent-pass blackbox testing, scout-medic triage, and HITL /baton handoff.",
-  "version": "2.0.0",
+  "description": "Solo by default. Inspect bounded source slices, run focused checks and review changes inline.",
+  "version": "2.4.0",
   "suggestedPrompts": [
-    "Run PromptPrism (prompt-prism) on my high-level goal, agree on the sharpest plan, and show me the summary before coding",
-    "Ask PromptPrism (prompt-prism) for a Mode 1 Pre-Code Crucible + repo_graph.py lock-check before splitting this multi-file refactor",
-    "Run /baton before /compact to freeze decisions, graveyard traps, and @HITL_OVERRIDE state",
-    "Send the latest QA screenshot to warm PromptPrism (prompt-prism) for a Mode 2b Visual Eyeball Sign-Off before committing"
+    "Use [SNIPER] to fix the selected symbol and run a focused check.",
+    "Use [COOK] to implement this change sequentially with zero helpers.",
+    "Use [REDTEAM] to challenge this design inline.",
+    "Run /baton before /compact."
   ]
 }

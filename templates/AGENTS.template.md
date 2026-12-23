@@ -41,9 +41,11 @@
 
 ---
 
-## 5. Subagent & Compaction Protocol
-- **3-Gate Auto-Bypass & Warm Cache:** Handle clear 1–2 file fixes directly. Pin **1 warm `@prompt-prism`** per session via `send_message` on 3+ file, cross-layer, visual, or ambiguous tasks (re-spawn ONLY on restart, model change, user cancel, or `>50%` context bloat). Reuse idle workers via `send_message` for warm same-file follow-ups; spawn fresh for parallel lanes, unrelated modules, or clean-slate pivots.
-- **Mandatory Worker Receipt Line 1:** Every worker completing a `<PRISM_DIRECTIVE>` MUST open its receipt with:
-  `0. PRISM ACK: <verified file::symbol> | <exact 1-line bb_test.py PASS output>`
-- **Context Firewall (`@scout-medic`):** Delegate 5+ file codebase scouting or `.blackbox/` failure triage to `@scout-medic` (`flash` model, `< 180`-token summaries).
-- **Compaction Handoff (`/baton`):** Before `/compact`, run `/baton` to update `.blackbox/BATON.md` (preserving `@HITL_OVERRIDE`), then re-hydrate from `BATON.md` + `AGENTS.md` + `founder_dna.md`.
+## 5. PromptPrism v2.4 workflow
+
+**SOLO by default.** Use zero helpers at every project size. Plan, inspect, edit, test and review inline. File count, failures, visual work and long context never trigger delegation. Only an explicit user request such as `[DUO]` permits one read-only helper per task, with fresh isolated context. If isolation is unavailable, stay solo. Send only the goal, relevant spans or diff, constraints and one question. No inherited thread, nested delegation, replacements or automatic follow-ups. A no-agent request always wins.
+
+- Ground once in this file, relevant founder preferences and the active baton. Preserve `@HITL_OVERRIDE`. Reuse verified facts until the file changes. Use `python scripts/repo_graph.py --context file::symbol`, then `--slice file::start-end` only for missing lines. Avoid dumping whole files and logs.
+- `[SNIPER]` uses DIRECT_SURGERY on the owning symbol. `[COOK]` handles larger changes sequentially. Lock shared signatures first. If WAVE0_ADD_ORACLE_THEN_EDIT appears, add a regression check. `[REDTEAM]` challenges the premise inline before editing.
+- Check defaults, import order, wire keys, units and side effects. Verify with `python scripts/bb_test.py --changed`, the project gate and `--verify-couplings` for contract edits. Inspect one failure via `--show 1 --max-lines 24`. Review scoped diffs against the original goal. Hand off visual checks unless requested.
+- Run `/baton` before `/compact`. Retain the goal, decisions, failed approaches, changed symbols and next check. Never copy raw transcripts.

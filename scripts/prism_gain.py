@@ -371,6 +371,25 @@ def compute_metrics(
     bb_recalls = [e for e in events if e.tool == "bb_recall"]
     repo_graphs = [e for e in events if e.tool == "repo_graph"]
 
+    # Count only observed packet output. No assumptions about provider billing,
+    # implicit cache hits, hidden prompts, or assistants launched by other tools.
+    packets = [e for e in events if e.tool == "context"]
+    seen_packets: set[tuple[str, str]] = set()
+    repeated_bytes = 0
+    for event in packets:
+        key = (event.workspace, event.target)
+        if key in seen_packets:
+            repeated_bytes += event.emitted_bytes
+        seen_packets.add(key)
+    context_usage = {
+        "packets": len(packets),
+        "emitted_bytes": sum(e.emitted_bytes for e in packets),
+        "repeated_packets": len(packets) - len(seen_packets),
+        "repeated_bytes": repeated_bytes,
+        "reported_helpers": sum(1 for e in events if e.tool == "helper" and e.mode == "reported"),
+        "verification_ms": sum(e.elapsed_ms for e in bb_tests),
+    }
+
     # --- (a) Stdout Compression (Exact Net Accounting across ALL bb_test kinds) ---
     bb_total_runs = len(bb_tests)
     bb_raw_bytes = sum(e.raw_bytes for e in bb_tests)
@@ -631,6 +650,7 @@ def compute_metrics(
         "window_tokens": ref_window,
         "workspaces_count": len(db_paths),
         "total_events": len(events),
+        "context_usage": context_usage,
         "stdout": {
             "bb_test_runs": bb_total_runs,
             "raw_bytes": bb_raw_bytes,
@@ -771,6 +791,7 @@ def render_terminal(metrics: dict[str, Any]) -> str:
         else ""
     )
 
+    usage = metrics["context_usage"]
     ev_lbl = "event" if metrics["total_events"] == 1 else "events"
     eff_lbl = _fmt_efficiency_label(s)
     kind_lbl = _fmt_kind_groups(s, sep=" | ")
@@ -783,6 +804,9 @@ def render_terminal(metrics: dict[str, Any]) -> str:
             f"(net {_fmt_int(s['net_saved_tokens'])} saved | {_fmt_pct(s['compression_pct'])})"
         ),
         f"   CLI Efficiency     : {eff_lbl}",
+        f"   Context packets    : {usage['packets']} ({usage['emitted_bytes']} bytes, "
+        f"{usage['repeated_packets']} repeats) | helpers reported: {usage['reported_helpers']} "
+        f"| verification: {usage['verification_ms']} ms",
         f"   Kind Breakdown     : {kind_lbl}",
         (
             f"b) AST Offload        : corpus {_fmt_int(a['corpus_tokens'])} tok off-context "
@@ -860,6 +884,7 @@ def render_markdown(metrics: dict[str, Any]) -> str:
     )
 
     span = "all-time" if metrics["days"] <= 0 else f"last {metrics['days']}d"
+    usage = metrics["context_usage"]
     ev_lbl = "event" if metrics["total_events"] == 1 else "events"
     eff_lbl = _fmt_efficiency_label(s)
     kind_md = _fmt_kind_groups(s, sep=" · ")
@@ -868,6 +893,8 @@ def render_markdown(metrics: dict[str, Any]) -> str:
         "",
         "| Metric | Value | Detail |",
         "|---|---|---|",
+        f"| **Context packets** | {usage['packets']} | {usage['emitted_bytes']} bytes, "
+        f"{usage['repeated_packets']} repeats, {usage['reported_helpers']} helpers reported |",
         (
             f"| **Stdout Compression** | `{_fmt_pct(comp)}` | "
             f"`{_fmt_int(s['raw_tokens'])}` raw → `{_fmt_int(s['emitted_tokens'])}` emitted "
@@ -1097,6 +1124,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="prism_gain.py",
         description="PromptPrism v2 Context ROI & Recall Telemetry Scorecard.",
     )
+    parser.add_argument("--record-helper", action="store_true",
+                        help="Record one user-authorized helper launch in the workspace ledger.")
     parser.add_argument(
         "--root",
         default=".",
@@ -1181,6 +1210,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.record_helper:
+        log_event(Path(args.root), tool="helper", mode="reported")
+        return 0
     if args.reset:
         if not args.yes:
             print("Refusing to reset telemetry ledger without --yes.", file=sys.stderr)

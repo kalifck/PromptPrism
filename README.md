@@ -2,10 +2,10 @@
   <img src="assets/hero-banner.jpg" alt="PromptPrism — One raw human prompt beam refracted through live codebase context into five parallel engineering laser beams" width="100%" />
 </p>
 
-<h1 align="center">PromptPrism v2</h1>
+<h1 align="center">PromptPrism v2.4</h1>
 
 <p align="center">
-  <strong>Drop your raw, unordered idea in. One crystal pass against your live repo refracts it into a locked-in engineering spectrum — <em>before</em> your coding agents cook.</strong>
+  <strong>Plan, edit and review in one conversation. Bring in only the code you need.</strong>
 </p>
 
 <p align="center">
@@ -17,38 +17,31 @@
 
 ---
 
-## Why PromptPrism v2?
+## Solo by default
 
-Most "prompt enhancers" rewrite your message with fluffy buzzwords (*"write clean, scalable, production-ready code"*) **without reading a single line of your repository**. That creates a telephone game where builder agents hallucinate file paths, collide on shared helpers or `conftest.py`, dump 2,000-line test logs into context, and burn **50k–200k tokens** thrashing through broken retries.
+The main assistant handles every task with **zero helpers**, including large refactors, debugging and review. File counts, failures and a long conversation never trigger delegation. The local Python tools can index a large repository without sending its contents to a model.
 
-**PromptPrism v2** is a portable, **zero-dependency Google Antigravity Workspace Customization kit** built around a strictly read-only **Codebase-Grounded Reality Compiler & Falsification Ratchet** (`@prompt-prism`), paired with a Flash context-firewall scout (`@scout-medic`), an active AST blast-radius & lock-check engine (`scripts/repo_graph.py`), a silent-pass blackbox test runner (`scripts/bb_test.py`), and a HITL post-compaction handoff skill (`/baton`).
+| Request | What happens |
+|---|---|
+| Ordinary request or `[SNIPER]` | Inspect the owning symbol, edit and run a focused check. |
+| `[COOK]` | Settle shared contracts first, then implement and verify sequentially. |
+| `[REDTEAM]` | Challenge the proposal inline before editing. |
+| Explicit helper request such as `[DUO]` | Allow at most one read-only helper for the entire task. Send one question, relevant snippets and constraints in fresh context. Stay solo if isolation is unavailable. |
 
-### What's New in v2
+A no-helper instruction always wins. These are instructions for the host assistant. PromptPrism has no control over provider billing or delegation by other plugins.
+
+### Local tools
 
 | Component | Path | Purpose |
 |---|---|---|
-| **`@prompt-prism` v2** | `agents/antigravity/agents/prompt-prism.md` | Persona-free Reality Compiler & Falsification Ratchet (`inheritMcp: false` default, 3-tier memory load, AST `--impact`/`--lock-check`, side-effect-free scratch policy, Turn 2+ `git status`/`git diff --stat` disk-delta sensor, mechanical `0. PRISM ACK`, Hand-in-Hand HITL Smoke Handoff) |
 | **AST Blast-Radius, Contracts & ADRs** | `scripts/repo_graph.py` | Pure stdlib Python `ast` + zero-dep JS/TS, C/C++ & Rust edge scanner with `mtime` cache (`.blackbox/graph_cache.json`), regex fallback on `SyntaxError`, `> 8` leaf fan-out collapse, executable `.agents/couplings.json` (`--verify-couplings`), gated `docs/adr/` + 1-command `--graduate-adr`, read-only `--outline`, `--lock-check`, `--write-map` (`< 12 KB`) |
 | **Silent-Pass Multi-Kind Runner** | `scripts/bb_test.py` | Multi-kind blackbox wrapper (`--kind test\|typecheck\|lint\|build\|diff\|3d\|cmd` + `.agents/bb_test.json` profiles + `--changed` blast-radius test selection); archives full logs in `.blackbox/latest_raw.log` + indexed `.blackbox/latest_fail.json`; 1-line `PASS [...]` / `<= 3`-line `NO PASS`, shell-safe `--show 1`, adaptive `--max-lines` hints, Strike-2 auto-slice, smart diff collapse |
 | **3D / G-Code Oracle *(opt-in)*** | `scripts/bb_3d.py` | Pure-stdlib pre-digester & physics oracle (`--with-3d`) for `.gcode` (incl. `G2/G3` arcs, pre-layer-0 primes, comment-free FullControl Z-bands & `dE/dL` percentiles), binary/ASCII `.stl`, and ISO-10303-21 `.step`: `<= 250`-tok `--summary`, stateful `--slice` (`STATE_IN`/`STATE_OUT`), `--check` (`BLOB`/`PLUNGE`/`CONE`/`OPEN_MESH`/`NAN`) |
 | **Context ROI & Recall Telemetry** | `scripts/prism_gain.py` | Silent SQLite WAL ledger (`.blackbox/prism_metrics.db`, `PRISM_METRICS=0` opt-out) tracking per-kind net stdout compression, slice-capped 1-hop AST offload, `deep_recall` health, episode 1-shot recovery, and dual 500k window runway (`--markdown` / `--json` / `--roots`) |
 | **Telemetry UI MCP App *(opt-in)*** | `plugins/prism-telemetry-ui/` | Optional local Antigravity MCP App (`--with-ui`) providing an `aux_pane` side-panel and `global` full-page dark/light dashboard over `prism_gain.py --json`; UI helpers use `_meta.ui.visibility: ["app"]` (0 schema bloat by default) |
 | **Adversarial Bench & Grade Gate** | `scripts/prism_bench.py` | Red-team benchmark & A–F grading gate (`tests/test_adversarial_bench.py`) scoring every v2.1 module on token delta (with double-read penalty), CPU latency, KV prefix stability, silent-bug catch rate, and code weight |
-| **`@scout-medic` Subagent** | `agents/antigravity/agents/scout-medic.md` | Isolated `flash` read-only context firewall (`inheritMcp: false`) for 5+ file scouting and `.blackbox/` triage returning `< 180`-token summaries |
 | **`/baton` HITL Skill** | `agents/antigravity/skills/baton/SKILL.md` | Refreshes machine state in `.blackbox/BATON.md` (`UPDATED_AT`, `GIT_HEAD_SHA`, `ACTIVE_OBJECTIVE`, `LOCKED_DECISIONS`, `GRAVEYARD`, `NEXT_VERIFY`) without overwriting human `@HITL_OVERRIDE`, and prints the exact `/compact` re-hydration command |
 | **Workspace Installer & Hooks** | `prism_init.py` | Cross-platform Python stdlib installer (`--target`, `--dry-run`, `--force-scripts`, `--install-global-rule`, `--with-ui`, `--with-hooks`, `--with-3d`); non-destructively preserves existing `AGENTS.md` and `.agents/founder_dna.md` |
-
-### The 5-Band Engineering Spectrum
-
-| Band | Refraction Output | What It Prevents |
-|---|---|---|
-| 🔵 **Cyan** | **Disjoint File & Chokepoint Locks** | Parallel workers overwriting each other or colliding on shared helpers / `conftest.py` (`WRITE: W1 \| READ-ONLY: W2`) |
-| 🟢 **Emerald** | **Verified Wire & Dark-Matter Contracts** | Hallucinated API keys, unit/stride drift, or broken cross-language edges declared in `.agents/couplings.json` |
-| 🟡 **Amber** | **Top-4 Bug Pre-Flight + Falsification Audit** | Init/TDZ load-order crashes, fallback-priority clobbering, contract drift, dirty test fixtures, and silent collateral edits |
-| 🔴 **Coral** | **Mandatory `10× Leap Check`** | Settling for slow incremental workarounds when a cleaner architecture breaks the trade-off curve |
-| 🟣 **Violet** | **HITL Smoke Handoff & Opt-In `Mode 2b`** | After green deterministic CLI tests, hands live UI checks to the human via a 3-bullet smoke checklist (skipping 20k-token headless browser QA unless requested or unattended) |
-
----
 
 ## Orthogonal 3-Tier Memory Architecture
 
@@ -64,37 +57,18 @@ Optional global rule (`--install-global-rule`): writes a `< 180`-token `always_o
 
 ---
 
-## How Orchestrator + `@prompt-prism` + `@scout-medic` Collaborate
+## Update an existing workspace
 
-<p align="center">
-  <img src="assets/refraction-diagram.jpg" alt="Scattered chaotic white sparks entering a crystal prism and emerging as five perfectly parallel neon beams" width="100%" />
-</p>
+From a current PromptPrism checkout, preview the migration. Remove `--dry-run` to apply it.
 
-```mermaid
-flowchart LR
-    H["Raw Human Prompt"] --> G{"3-Gate Auto-Bypass"}
-    G -- "1-2 clear files" --> D["Direct Edit (0 extra tokens)"]
-    G -- "5+ file scout / log triage" --> SM["@scout-medic (Flash Firewall)<br/>repo_graph / bb_test --show<br/>&lt; 180-token summary"]
-    SM --> O["Main Orchestrator"]
-    G -- "3+ files / cross-layer / visual" --> P["@prompt-prism (Warm Read-Only)<br/>3-Tier Memory + repo_graph.py<br/>--impact &amp; --lock-check"]
-    P --> S["&lt;PRISM_DIRECTIVE&gt;<br/>Locks · Contracts · Top-4 · 10x Leap"]
-    S --> W1["Worker W1"]
-    S --> W2["Worker W2"]
-    W1 --> T["python scripts/bb_test.py<br/>1-line PASS / &lt;= 3-line NO PASS"]
-    W2 --> T
-    T -- "0. PRISM ACK + git diff" --> P2["@prompt-prism Mode 2 / 2b<br/>Disk-Delta Sensor + Falsification"]
-    P2 -- "Before /compact" --> B["/baton -&gt; .blackbox/BATON.md"]
+```sh
+python prism_init.py --target /path/to/project --migrate-solo --force-scripts --dry-run
 ```
 
-1. **Routine 1–2 file tweaks:** Orchestrator edits directly (**0** extra subagent tokens).
-2. **Broad exploration (5+ files) or `.blackbox/` failure triage:** Orchestrator delegates to **`@scout-medic`** (`model: flash`, `inheritMcp: false`), keeping raw search output and stack traces quarantined outside the main window and returning a `< 180`-token summary.
-3. **Mode 1 Pre-Code Crucible (3+ files, cross-layer, parallel workers, visual):** Orchestrator spawns **`@prompt-prism`** once (reused warm via `send_message` on Turn 2+). PromptPrism loads the 3-tier memory (`founder_dna.md`, `AGENTS.md`, `BATON.md`), queries `repo_graph.py --impact` and `--lock-check`, checks `.agents/couplings.json`, runs the `10× Leap Check` + Top-4 Bug Pre-Flight, and emits a `< 600`-token `<PRISM_DIRECTIVE>` locking shared chokepoints (`WRITE: W1 | READ-ONLY: W2`).
-4. **Execution & Silent-Pass Verification:** Workers paste `<PRISM_DIRECTIVE>` at Line 1, run `python scripts/bb_test.py` (1-line `PASS [...]` or `<= 3`-line `NO PASS` with `--show`), and open completion receipts with:
-   `0. PRISM ACK: <verified file::symbol> | <exact 1-line bb_test.py PASS output>`
-5. **Mode 2 Falsification Ratchet & Hand-in-Hand HITL Sign-Off:** Warm `@prompt-prism` runs the Disk-Delta Sensor (`git status --porcelain` + `git diff --stat`) and assumes a contract/unit/lock defect exists until disproven against `AGENTS.md` and `couplings.json`. For interactive UI work after green deterministic tests, hand off a 3-bullet Human Smoke Checklist instead of burning tokens on headless browser QA — reserve `Mode 2b` screenshot inspection via `view_file` for explicit visual-QA requests, unattended runs, or human-supplied screenshots.
-6. **Clean Compaction:** Run `/baton` before `/compact` so `.blackbox/BATON.md` freezes settled decisions and `GRAVEYARD` dead-ends without overwriting `@HITL_OVERRIDE`.
-
----
+- `--migrate-solo` creates a missing `AGENTS.md` or replaces recognized legacy routing rules. It saves the original in `.blackbox/` and preserves human overrides. Check custom instructions and any separately installed provider prompts for older delegation rules.
+- `--force-scripts` replaces the installed Python tools. Keep your customizations before using it. Add `--with-3d` for the optional print tools.
+- If you use the Gemini global rule, add `--install-global-rule` to replace it across workspaces. Check for local customizations first.
+- Start a fresh session to reload instructions. Use [the workflow guide](docs/PROTOCOL.md) for scoped context and failure triage.
 
 ## Quickstart — Installing PromptPrism v2
 
@@ -106,7 +80,7 @@ Pure Python 3.10+ standard library — works identically on Windows, macOS, and 
 python prism_init.py --target /path/to/your-workspace --dry-run
 
 # Install agents, /baton skill, repo_graph.py, bb_test.py, and missing scaffolds
-python prism_init.py --target /path/to/your-workspace
+python prism_init.py --target /path/to/your-workspace --init-agents
 
 # Optional: also install the < 180-token global micro-rule to ~/.gemini/config/rules/context-hygiene.md
 python prism_init.py --target /path/to/your-workspace --install-global-rule
@@ -127,7 +101,7 @@ python prism_init.py --target /path/to/your-workspace --force-scripts
 
 **Non-destructive & zero-bloat guarantees:**
 - Creates `.agents/founder_dna.md`, `.agents/couplings.json`, `.blackbox/BATON.md`, and appends `.blackbox/` to `.gitignore` **only if missing**.
-- **Never** overwrites an existing project `AGENTS.md`, `.agents/founder_dna.md`, or `~/.gemini/AGENTS.md` (pass `--init-agents` only if you want to create a starter `AGENTS.md` when none exists).
+- Existing `AGENTS.md` stays intact unless you pass `--migrate-solo`. Use `--init-agents` for a new project. Existing founder preferences and `~/.gemini/AGENTS.md` stay intact.
 - **Opt-in MCP UI:** Without `--with-ui`, no `mcp_config.json` or UI plugin is installed — CLI-only workspaces pay **0** MCP schema tokens. When `--with-ui` is enabled, `.agents/plugins/prism-telemetry-ui/` exposes `aux_pane` and `global` entrypoints ("Prism Telemetry"), keeps data-fetch/export helpers hidden from the model via `_meta.ui.visibility: ["app"]`, and returns compact plain-text fallback summaries if invoked from Antigravity CLI.
 
 ### Everyday Kit Commands (Inside Any Installed Workspace)
@@ -191,30 +165,15 @@ curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/in
 
 ---
 
-## Real Example & 30-Second Zero-Setup Demo
+## Check context use
 
-This repository still ships [`examples/demo-dashboard/`](examples/demo-dashboard/) — a tiny zero-dependency 5,000-row dashboard (`index.html`, `styles.css`, `app.js`) with 3 planted real-world bugs (broken dark-mode overrides, O(N²) `innerHTML +=` scroll lag, and a stubbed export button):
+```sh
+python scripts/repo_graph.py --context scripts/repo_graph.py::RepoGraph.render_impact
+python scripts/repo_graph.py --slice scripts/repo_graph.py::1-25 --max-bytes 1024
+python scripts/prism_gain.py --json
+```
 
-1. Open `examples/demo-dashboard/index.html` in your browser.
-2. Prompt your AI agent:
-   > **"Run PromptPrism on `examples/demo-dashboard`: yo cook me a full meal — add real dark mode, instant search, crisp PDF export, and kill the scroll lag!"**
-3. Watch PromptPrism read the real files, catch all 3 traps, fire the `10× Leap Check` (30-row virtualizer + browser `@media print`, 0 KB deps), and emit a tight `<PRISM_DIRECTIVE>` that ships cleanly on Attempt 1.
-
----
-
-## Real Token Math: More or Fewer Tokens?
-
-PromptPrism uses a **3-Gate Auto-Bypass Router** — it **rests on trivial edits** (`0` extra tokens) and pays for itself **5×–10× over** on complex multi-file tasks by cutting exploratory reads, silencing noisy test logs (`bb_test.py`), and eliminating retry loops:
-
-| Task Size | Direct (No PromptPrism) | Via Warm PromptPrism v2 | Net Token Impact |
-|---|---:|---:|---|
-| **Trivial 1–2 file fix** | `3k – 8k` | *(Auto-Bypassed!)* | **`0` extra tokens** |
-| **Medium 2–4 file feature** | `25k – 45k` *(often 1 retry)* | `18k – 30k` *(warm delta + silent `bb_test`)* | **`-20%` to `-35%` fewer** |
-| **Hard multi-file / cross-layer PR** | `100k – 250k+` *(collisions, raw tracebacks, retries)* | `40k – 75k` *(AST lock-check + Attempt 1 PASS)* | **`-45%` to `-70%` fewer tokens** |
-
-Read the full protocol in [`docs/PROTOCOL.md`](docs/PROTOCOL.md) and the engineering thesis in [`docs/THESIS.md`](docs/THESIS.md).
-
----
+`context_usage` counts output bytes from successful context and slice queries, identical repeated packets, manually reported helpers and verification time. Repeated queries have the same output digest in the same workspace. The ledger stores a digest instead of source text. Use `--record-helper` once per actual helper launch when tracking usage. Set `PRISM_METRICS=0` to disable logging. Token savings estimates use heuristics. Only your provider can report actual quota usage.
 
 ## Repository Layout
 
@@ -226,7 +185,7 @@ PromptPrism/
 │   │   ├── plugin.json                     # Antigravity plugin manifest (v2.0.0)
 │   │   ├── agents/
 │   │   │   ├── prompt-prism.md             # PromptPrism v2 Reality Compiler & Falsification Ratchet
-│   │   │   └── scout-medic.md              # Flash read-only context-firewall subagent (< 180 tokens)
+│   │   │   └── scout-medic.md              # Optional isolated read-only scout
 │   │   └── skills/
 │   │       └── baton/SKILL.md              # /baton HITL post-compaction handoff skill
 │   ├── claude-code/                        # Claude Code subagent

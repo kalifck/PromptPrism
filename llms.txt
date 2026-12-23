@@ -1,29 +1,12 @@
-# PromptPrism v2
+# PromptPrism v2.4
 
-> Portable, zero-dependency Google Antigravity Workspace Customization kit anchored by a strictly read-only Codebase-Grounded Reality Compiler & Falsification Ratchet (`@prompt-prism`), paired with a Flash context-firewall scout (`@scout-medic`), an active AST blast-radius & lock-check engine (`scripts/repo_graph.py`), a silent-pass blackbox test runner (`scripts/bb_test.py`), a HITL `/baton` compaction handoff skill, and a non-destructive workspace installer (`prism_init.py`).
+A local Python toolkit for scoped repository context, tests and session handoffs.
 
-## Key Facts
-- License: Apache-2.0 (see LICENSE and NOTICE)
-- Zero runtime dependencies (Python 3.10+ stdlib only + pure Markdown Antigravity/Claude/OpenCode/Cursor definitions)
-- Orthogonal 3-Tier Memory: `.agents/founder_dna.md` (<= 15-line curated product taste) + `AGENTS.md` (800-1,400 token technical Sniper Spine) + `.blackbox/BATON.md` (HITL `@HITL_OVERRIDE` + machine handoff)
-- Active AST Blast-Radius & Lock Engine (`scripts/repo_graph.py`): `mtime` cache in `.blackbox/graph_cache.json`, regex fallback on `SyntaxError`, `> 8` leaf fan-out collapse, `.agents/couplings.json` overlay, `--impact` (< 35 lines), `--lock-check`, `--write-map` (< 12 KB `model_decision` rule)
-- Silent-Pass Test Wrapper (`scripts/bb_test.py`): 1-line `PASS [...]` / `<= 3`-line `NO PASS` stdout contract with `.blackbox/latest_raw.log`, `.blackbox/latest_fail.json`, and `--show "<id>" --max-lines 40`
-
-## Install
-- Antigravity v2 Workspace Kit (cross-platform Python 3.10+):
-  `python prism_init.py --target /path/to/workspace [--install-global-rule] [--dry-run] [--force-scripts]`
-- Multi-harness zero-clone remote installers (Antigravity, Claude Code, OpenCode, Cursor / Codex — usable standalone or inside multi-provider hosts like T3 Code):
-  - macOS / Linux / WSL: `curl -fsSL https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.sh | bash -s -- --all --init-dna`
-  - Windows PowerShell: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kalifck/PromptPrism/main/scripts/install.ps1))) -All -InitDna`
-
-## Core Files
-- [README](https://github.com/kalifck/PromptPrism/blob/main/README.md): v2 architecture, 3-tier memory model, `prism_init.py` usage, collaboration flow, and 30-second demo
-- [Protocol Spec](https://github.com/kalifck/PromptPrism/blob/main/docs/PROTOCOL.md): v2.0 Orchestrator <-> `@prompt-prism` <-> `@scout-medic` protocol
-- [Engineering Thesis](https://github.com/kalifck/PromptPrism/blob/main/docs/THESIS.md): Intent vs. Grounding, Context Window Quarantine, and ROI curve
-- [Workspace Installer](https://github.com/kalifck/PromptPrism/blob/main/prism_init.py): Non-destructive Python 3.10+ installer
-- [PromptPrism v2 Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/prompt-prism.md): Read-only Reality Compiler & Falsification Ratchet
-- [Scout-Medic Subagent](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/agents/scout-medic.md): Flash read-only context-firewall subagent (< 180-token summaries)
-- [Baton Skill](https://github.com/kalifck/PromptPrism/blob/main/agents/antigravity/skills/baton/SKILL.md): `/baton` HITL post-compaction handoff skill
-- [AST Graph Engine](https://github.com/kalifck/PromptPrism/blob/main/scripts/repo_graph.py): `--impact`, `--lock-check`, `--write-map`
-- [Blackbox Test Runner](https://github.com/kalifck/PromptPrism/blob/main/scripts/bb_test.py): Silent-pass wrapper & `--show` failure slicer
-- [Templates](https://github.com/kalifck/PromptPrism/blob/main/templates/AGENTS.template.md): `AGENTS.template.md`, `founder_dna.template.md`, `BATON.template.md`, `couplings.template.json`, `rules/context-hygiene.md`
+- SOLO by default. Zero helpers for all task sizes, failures and reviews. Handle [SNIPER], [COOK] and [REDTEAM] inline.
+- Only an explicit user request such as [DUO] permits a single isolated read-only helper per task. Never inherit history, delegate again or spawn replacements. Stay solo if isolation is unavailable or the user forbids delegation.
+- Read applicable project rules once. Preserve @HITL_OVERRIDE and use /baton before compaction.
+- Use python scripts/repo_graph.py --context file::symbol or --slice file::start-end. Narrow truncated ranges.
+- Use python scripts/bb_test.py --changed for impacted Python tests and run the project gate before release.
+- Install with python prism_init.py --target PATH --init-agents. Preview upgrades with --migrate-solo --force-scripts --dry-run.
+- [Workflow](docs/PROTOCOL.md)
+- [Installation and metrics](README.md)

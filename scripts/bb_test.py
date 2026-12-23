@@ -907,31 +907,22 @@ def _git_changed_files(root: Path, *, base_ref: str | None = None) -> list[str]:
     changed: set[str] = set()
     try:
         st = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain"],
+            ["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, shell=False,
         )
-        if st.returncode == 0:
-            for line in st.stdout.splitlines():
-                if len(line) < 4:
-                    continue
-                raw = line[3:].strip()
-                if " -> " in raw:
-                    raw = raw.split(" -> ", 1)[1].strip()
-                raw = raw.strip('"').replace("\\", "/")
-                if raw:
-                    changed.add(raw)
+        if st.returncode:
+            raise ValueError("cannot determine changed files from git status")
+        changed.update(line[3:] for line in st.stdout.split("\0") if len(line) > 3)
         if base_ref:
             df = subprocess.run(
-                ["git", "-C", str(root), "diff", "--name-only", base_ref],
+                ["git", "-C", str(root), "diff", "--name-only", "-z", "--no-renames", "--end-of-options", base_ref, "--"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, shell=False,
             )
-            if df.returncode == 0:
-                for line in df.stdout.splitlines():
-                    raw = line.strip().replace("\\", "/")
-                    if raw:
-                        changed.add(raw)
-    except (OSError, subprocess.SubprocessError):
-        return []
+            if df.returncode:
+                raise ValueError(f"cannot determine changed files against {base_ref}")
+            changed.update(filter(None, df.stdout.split("\0")))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot determine changed files from Git") from exc
     return sorted(changed)
 
 
@@ -943,7 +934,7 @@ def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[l
 
     def is_test(rel: str) -> bool:
         name = Path(rel).name
-        return rel.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+        return rel.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")) and name != "bb_test.py"
 
     script_dir = str(Path(__file__).resolve().parent)
     if script_dir not in sys.path:
@@ -1482,13 +1473,29 @@ def main(argv: list[str] | None = None) -> int:
     extra_args = list(opts["extra_args"])
     if opts["changed"]:
         t_ch = time.monotonic()
-        changed_files, impacted_tests = _select_changed_tests(
-            opts["root"].resolve(), base_ref=opts["changed_base"]
-        )
+        try:
+            changed_files, impacted_tests = _select_changed_tests(
+                opts["root"].resolve(), base_ref=opts["changed_base"]
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         if not impacted_tests:
             el = time.monotonic() - t_ch
             print(f"PASS [changed | 0 impacted tests ({len(changed_files)} changed) | {el:.2f}s]")
             return 0
+        # A shell chain cannot safely accept arbitrary file names. Keep it as
+        # the separate full gate and use argv for the changed-only pytest run.
+        cfg = _load_config(opts["root"].resolve())
+        if opts["profile"] or opts["kind"] not in (None, "test", "cmd"):
+            print("Error: --changed requires pytest or a direct --cmd test runner", file=sys.stderr)
+            return 2
+        if opts["cmd"] and _has_unquoted_shell_ops(opts["cmd"]):
+            print("Error: --changed needs a direct command, not a shell chain", file=sys.stderr)
+            return 2
+        if not opts["cmd"] and _has_unquoted_shell_ops(str(cfg.get("cmd") or "")):
+            opts["cmd"] = f'"{sys.executable}" -m pytest --tb=short -r fE'
+            opts["kind"] = "test"
         extra_args = [*impacted_tests, *extra_args]
 
     try:

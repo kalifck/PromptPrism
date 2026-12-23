@@ -25,7 +25,7 @@ VERBATIM_LENS_2 = (
     '(*hours/days/weeks/sprints*) or propose intra-task throwaway "Phase 1 MVP" compatibility shims '
     "when a deterministic CPU oracle exists and callers can be migrated in the same session. "
     "**Carve-outs (NEVER flatten):** (i) Wave-0 contract+oracle locks on shared `--lock-check` "
-    "chokepoints before same-session `W1|W2` fan-out; (ii) permanent backwards-compatibility readers "
+    "chokepoints before changing shared signatures; (ii) permanent backwards-compatibility readers "
     "for persisted schemas/configs or public APIs; (iii) ambiguous UX/product taste not locked in "
     "`.agents/founder_dna.md`; (iv) `@HITL_OVERRIDE`, destructive/irreversible migrations, or missing "
     "physical/external runtime ground truth."
@@ -62,7 +62,7 @@ def test_prompt_prism_v2_frontmatter_and_upgrades() -> None:
 
     text = p.read_text(encoding="utf-8")
     assert "Principal Founder" not in text
-    assert "PromptPrism v2.2" in text
+    assert "PromptPrism v2.4" in text
     assert "Falsification Ratchet" in text
     assert ".blackbox/BATON.md" in text
     assert "@HITL_OVERRIDE" in text

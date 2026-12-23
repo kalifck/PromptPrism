@@ -2,7 +2,7 @@
 """PromptPrism v2 — Portable Zero-Dependency Antigravity Workspace Installer.
 
 Usage:
-  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--with-hooks] [--with-3d] [--dry-run] [--force-scripts]
+  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--with-hooks] [--with-3d] [--dry-run] [--force-scripts] [--migrate-solo]
 
 Safely installs deterministic PromptPrism v2 customizations (`prompt-prism.md`,
 `scout-medic.md`, `skills/baton/SKILL.md`, `scripts/repo_graph.py`, `scripts/bb_test.py`,
@@ -22,6 +22,7 @@ Claude/OpenCode hooks; they rely on `context-hygiene.md` and `AGENTS.md`.)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -404,6 +405,83 @@ def _ensure_gitignore_blackbox(target: Path, *, dry_run: bool) -> dict[str, str]
     }
 
 
+# Exact v2.2 and v2.3 template text so custom rules with similar headings survive.
+_LEGACY_DISPATCH = (
+    ('- **3-Gate Auto-Bypass & Warm Cache:** Handle clear 1–2 file fixes directly. Pin **1 warm '
+     '`@prompt-prism`** per session via `send_message` on 3+ file, cross-layer, visual, or ambiguous '
+     'tasks (re-spawn ONLY on restart, model change, user cancel, or `>50%` context bloat). Reuse idle '
+     'workers via `send_message` for warm same-file follow-ups; spawn fresh for parallel lanes, '
+     'unrelated modules, or clean-slate pivots.'),
+    ('- **Context Firewall (`@scout-medic`):** Delegate 5+ file codebase scouting or `.blackbox/` '
+     'failure triage to `@scout-medic` (`flash` model, `< 180`-token summaries).'),
+    ('- `[COOK]`: Single-session multi-wave execution (`TASK0_THEN_FANOUT_IF_SIGNATURE_CHANGES` / '
+     '`LOCK-CHECK: CLEAN` parallel fan-out; add oracle first on `WAVE0_ADD_ORACLE_THEN_EDIT`); pause '
+     'only on UX taste ambiguity or an unresolvable oracle failure.'),
+    ('- `[REDTEAM]`: Wake `@prompt-prism` Mode 4 strictly read-only (`0` file/DB mutations) to falsify '
+     'the premise before any code edits.'),
+    ('- Pin **1 warm `@prompt-prism`** (`Reality Compiler & Falsification Ratchet`) via `send_message` '
+     'on 3+ file, cross-layer, visual, or ambiguous tasks (re-spawn ONLY on restart, model change, user '
+     'cancel, or `>50%` bloat).'),
+    ('- Delegate 5+ file scouting or `.blackbox/` failure triage to `@scout-medic` (`Context Firewall & '
+     'Signature Extractor`, `< 180`-token sensor summaries).'),
+    ('- Reuse idle workers via `send_message` for warm same-file follow-ups; spawn fresh for parallel '
+     'lanes, unrelated modules, or clean-slate pivots.'),
+)
+
+
+def _migrate_solo(path: Path, kit_root: Path, dry_run: bool) -> dict[str, str]:
+    """Replace known dispatch bullets only, preserving unrelated bytes and human overrides."""
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    marker = "<!-- PromptPrism SOLO v2.4 -->"
+    result = {"action": "SKIP", "path": str(path), "detail": "no legacy routing matched"}
+    if marker in text or "## 5. PromptPrism v2.4 workflow" in text:
+        result["detail"] = "SOLO already installed"
+        return result
+    template = (kit_root / AGENTS_TEMPLATE_REL).read_text(encoding="utf-8")
+    policy = template.split("## 5. PromptPrism v2.4 workflow\n", 1)[1].strip()
+    lines = []
+    changed = protected = False
+    for raw in text.splitlines(keepends=True):
+        line = raw.strip()
+        if "@HITL_OVERRIDE:START" in line:
+            protected = True
+        if protected:
+            lines.append(raw)
+            if "@HITL_OVERRIDE:END" in line:
+                protected = False
+            continue
+        # SlicerCraft combines legacy dispatch and its own roster on one line.
+        if (line.startswith("- **Bypass & Team:**") and "warm " in line and "@prompt-prism" in line
+                and "@scout-medic" in line and " Team: " in raw):
+            raw = "- **Team:** " + raw.split(" Team: ", 1)[1]
+            changed = True
+        elif line.startswith(_LEGACY_DISPATCH):
+            rule = next(old for old in _LEGACY_DISPATCH if line.startswith(old))
+            changed = True
+            if line == rule:
+                continue
+            raw = raw.replace(rule, "-", 1)
+        lines.append(raw)
+    if not changed:
+        return result
+    if protected:
+        raise ValueError(f"Unclosed HITL override in {path}")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    replacement = (marker + "\n## PromptPrism workflow\n\n" + policy + "\n").replace("\n", nl)
+    updated = ("".join(lines) + nl + replacement).encode("utf-8")
+    backup = path.parent / ".blackbox" / ("AGENTS.before-solo-" + hashlib.sha256(original).hexdigest()[:12] + ".md")
+    if not dry_run:
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if not backup.exists():
+            backup.write_bytes(original)
+        if backup.read_bytes() != original or path.read_bytes() != original:
+            raise ValueError(f"Concurrent AGENTS change or backup mismatch at {path}")
+        path.write_bytes(updated)
+    result.update(action="DRY-RUN MIGRATE" if dry_run else "MIGRATE", detail=f"SOLO rules, backup {backup}")
+    return result
+
+
 def install_workspace(
     target: Path,
     *,
@@ -414,6 +492,7 @@ def install_workspace(
     dry_run: bool = False,
     force_scripts: bool = False,
     init_agents: bool = False,
+    migrate_solo: bool = False,
     kit_root: Path = KIT_ROOT,
     home_dir: Path | None = None,
 ) -> list[dict[str, str]]:
@@ -484,9 +563,11 @@ def install_workspace(
             )
         )
 
-    # 4. AGENTS.md preservation (optional create-only with --init-agents)
+    # 4. AGENTS.md preservation, except for explicit SOLO migrations
     agents_md = target_abs / "AGENTS.md"
-    if agents_md.exists():
+    if agents_md.exists() and migrate_solo:
+        actions.append(_migrate_solo(agents_md, kit_root, dry_run))
+    elif agents_md.exists():
         actions.append(
             {
                 "action": "SKIP",
@@ -494,7 +575,7 @@ def install_workspace(
                 "detail": "existing AGENTS.md preserved",
             }
         )
-    elif init_agents:
+    elif init_agents or migrate_solo:
         actions.append(
             _sync_file(
                 kit_root / AGENTS_TEMPLATE_REL,
@@ -628,6 +709,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Create AGENTS.md from templates/AGENTS.template.md ONLY if missing (never overwrites).",
     )
+    parser.add_argument(
+        "--migrate-solo", action="store_true",
+        help="Update recognized PromptPrism routing in AGENTS.md with a backup, or create it if absent.",
+    )
     return parser
 
 
@@ -645,6 +730,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             force_scripts=args.force_scripts,
             init_agents=args.init_agents,
+            migrate_solo=args.migrate_solo,
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

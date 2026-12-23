@@ -547,7 +547,7 @@ def test_topology_footer_line_cap_with_adrs_and_envelopes(tmp_path: Path) -> Non
     assert "ADR" not in topo_lines[0]
     assert (
         topo_lines[0]
-        == "Topology: 1 target(s), 28 caller(s) (chokepoint), 1 2-hop test oracle(s) -> DIRECT_IF_INTERNAL | TASK0_THEN_FANOUT_IF_SIGNATURE_CHANGES"
+        == "Topology: 1 target(s), 28 caller(s) (chokepoint), 1 2-hop test oracle(s) -> DIRECT_IF_INTERNAL | LOCK_CONTRACT_THEN_EDIT_SEQUENTIALLY"
     )
     assert lines[-3] == topo_lines[0]
     assert [ln for ln in lines if "ADR" in ln] == [

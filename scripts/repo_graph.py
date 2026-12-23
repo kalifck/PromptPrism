@@ -197,7 +197,7 @@ def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
 
 def _is_test_oracle(rel: str) -> bool:
     name = Path(rel).name
-    return name != "conftest.py" and (
+    return name not in ("conftest.py", "bb_test.py") and (
         name.startswith("test_") or name.endswith(("_test.py", "_test.rs")) or ".test." in name or ".spec." in name
     )
 
@@ -1008,7 +1008,7 @@ class RepoGraph:
 
         return [], sym_filter or raw
 
-    def render_impact(self, query: str) -> str:
+    def render_impact(self, query: str, *, compact: bool = False) -> str:
         """Render strictly < 35 lines of impact analysis."""
         matched_files, sym_filter = self.resolve_query(query)
         lines: list[str] = []
@@ -1127,10 +1127,21 @@ class RepoGraph:
         env = (
             "WAVE0_ADD_ORACLE_THEN_EDIT"
             if n_o == 0
-            else ("DIRECT_SURGERY" if n_t <= 2 and n_c == 0 else "DIRECT_IF_INTERNAL | TASK0_THEN_FANOUT_IF_SIGNATURE_CHANGES")
+            else ("DIRECT_SURGERY" if n_t <= 2 and n_c == 0 else "DIRECT_IF_INTERNAL | LOCK_CONTRACT_THEN_EDIT_SEQUENTIALLY")
         )
         topo_line = f"Topology: {n_t} target(s), {len(all_callers)} caller(s){choke}, {n_o} 2-hop test oracle(s) -> {env}"
         footer = [topo_line, *_active_adr_lines(self.root, matched_files)]
+        if compact:
+            def show(label, paths):
+                values = sorted(paths)
+                more = f" (+{len(values)-5})" if len(values) > 5 else ""
+                return label + ": " + (", ".join(values[:5]) or "-") + more
+
+            return "\n".join([
+                lines[0], topo_line, show("Tests", oracles), show("Callers", all_callers),
+                show("Contracts", {e["kind"] for e in couplings}),
+                *_active_adr_lines(self.root, matched_files),
+            ])
         cap = MAX_IMPACT_LINES - len(footer)
         if len(lines) > cap:
             kept = lines[: cap - 1]
@@ -1524,10 +1535,10 @@ def _outline_python(source: str) -> list[str]:
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 kw = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
                 ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
-                out.append(f"{pad}L{node.lineno} {kw} {node.name}({_format_args(node.args)}){ret}{doc(node)}")
+                out.append(f"{pad}L{node.lineno}-{node.end_lineno} {kw} {node.name}({_format_args(node.args)}){ret}{doc(node)}")
             elif isinstance(node, ast.ClassDef):
                 bases = ", ".join(ast.unparse(b) for b in node.bases)
-                out.append(f"{pad}L{node.lineno} class {node.name}{f'({bases})' if bases else ''}{doc(node)}")
+                out.append(f"{pad}L{node.lineno}-{node.end_lineno} class {node.name}{f'({bases})' if bases else ''}{doc(node)}")
                 walk(node.body, depth + 1)
 
     walk(tree.body, 0)
@@ -1650,6 +1661,96 @@ def graduate_adr(
     return f"CREATED {rel} ({len(lines)} lines | touches: {', '.join(globs)})", 0
 
 
+def _bounded(text: str, budget: int) -> str:
+    """Include the final newline in the UTF-8 output budget."""
+    data = text.encode("utf-8")
+    if len(data) < budget:
+        return text
+    note = "\n... [truncated, narrow the range or increase --max-bytes]"
+    return data[:budget - len(note) - 1].decode("utf-8", "ignore") + note
+
+
+def _symbol_range(rel: str, source: str, name: str) -> tuple[int, int]:
+    lines = source.splitlines()
+    if match := re.fullmatch(r"(\d+)-(\d+)", name):
+        start, end = map(int, match.groups())
+        if not 1 <= start <= end <= len(lines):
+            raise ValueError(f"invalid line range (file has {len(lines)} lines)")
+        return start, end
+    hits = []
+    if rel.endswith((".py", ".pyi")):
+        def visit(node, prefix=""):
+            for sub in ast.iter_child_nodes(node):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    qualified = prefix + sub.name
+                    if name in (qualified, sub.name):
+                        first = min([sub.lineno, *(d.lineno for d in sub.decorator_list)])
+                        hits.append((first, sub.end_lineno))
+                    visit(sub, qualified + ".")
+                else:
+                    visit(sub)
+
+        visit(ast.parse(source))
+    elif Path(rel).suffix.lower() in JS_TS_EXTS and re.fullmatch(r"[\w$]+", name):
+        # Best effort for JS/TS. Only accept declarations with a recognizable
+        # closing brace or a single-line assignment. Use a range for other syntax.
+        decl = re.compile(
+            r"^(\s*)(?:export\s+)?(?:default\s+)?(?:static\s+)?(?:async\s+)?"
+            rf"(?:(?:function|class)\s+{re.escape(name)}\b|(?:let|const|var)\s+{re.escape(name)}\s*=|"
+            rf"{re.escape(name)}\s*\([^;]*\)\s*\{{)"
+        )
+        for i, line in enumerate(lines):
+            m = decl.match(line)
+            if not m:
+                continue
+            if line.rstrip().endswith(";") or re.search(r"\{.*\}\s*,?\s*$", line):
+                hits.append((i + 1, i + 1))
+            elif line.rstrip().endswith("{"):
+                close = re.compile(re.escape(m[1]) + r"\}\s*[,;]?\s*(?://.*)?$")
+                for j in range(i + 1, len(lines)):
+                    if close.fullmatch(lines[j]):
+                        hits.append((i + 1, j + 1))
+                        break
+    if len(hits) != 1:
+        starts = ", ".join(str(a) for a, _ in hits[:6])
+        raise ValueError(f"{len(hits)} matches for {name} {starts}. Use file::start-end")
+    return hits[0]
+
+
+def render_packet(root: Path, query: str, context: bool, budget: int, *, use_cache: bool = True) -> tuple[str, int]:
+    """Return one bounded packet. Never put source text in telemetry."""
+    path, _, name = query.partition("::")
+    try:
+        file = (root / path).resolve(strict=True)
+        rel = file.relative_to(root).as_posix()
+        if _is_excluded_rel_path(rel) or not file.is_file():
+            raise ValueError("expected a project source file")
+        if file.suffix.lower() in {".stl", ".step", ".stp", ".gcode", ".bgcode"}:
+            raise ValueError("use bb_3d.py --summary for large print artifacts")
+        source = file.read_text(encoding="utf-8-sig")
+        if "\0" in source:
+            raise ValueError("binary file")
+        if name:
+            start, end = _symbol_range(rel, source, name)
+            body = "\n".join(f"{i} {line}" for i, line in
+                             enumerate(source.splitlines()[start - 1:end], start))
+            body = f"# {rel} L{start}-{end}\n{body}"
+        elif context:
+            entries = (_outline_python(source) if rel.endswith((".py", ".pyi"))
+                       else _outline_braces(source.splitlines()))
+            body = "\n".join(entries)
+        else:
+            raise ValueError("expected file::symbol or file::start-end")
+        if context:
+            graph = RepoGraph(root=root, use_cache=use_cache)
+            graph.build()
+            impact = graph.render_impact(rel, compact=True)
+            body = _bounded(impact, min(1400, budget // 2)) + "\n" + body
+        return _bounded(body, budget), 0
+    except (OSError, ValueError, SyntaxError, RecursionError) as exc:
+        return _bounded(f"Context error: {exc}", budget), 2
+
+
 def _parse_cli(argv: list[str]) -> dict[str, Any]:
     """Parse CLI arguments including `--lock-check <A...> -- <B...>` reliably."""
     opts: dict[str, Any] = {
@@ -1660,6 +1761,9 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         "write_map": False,
         "verify_couplings": False,
         "outline": None,
+        "slice": None,
+        "context": None,
+        "max_bytes": None,
         "graduate_adr": None,
         "why": "",
         "rule": "",
@@ -1689,6 +1793,17 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         if tok == "--verify-couplings":
             opts["verify_couplings"] = True
             i += 1
+            continue
+        if tok in ("--slice", "--context", "--max-bytes"):
+            if i + 1 >= len(argv):
+                raise ValueError(f"{tok} requires a value")
+            if tok == "--max-bytes":
+                opts["max_bytes"] = int(argv[i + 1])
+                if not 512 <= opts["max_bytes"] <= 65536:
+                    raise ValueError("--max-bytes must be between 512 and 65536")
+            else:
+                opts[tok[2:]] = argv[i + 1]
+            i += 2
             continue
         if tok == "--outline":
             if i + 1 >= len(argv):
@@ -1749,6 +1864,8 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
 def _usage() -> str:
     return (
         "Usage:\n"
+        "  python scripts/repo_graph.py [--root <dir>] --context file[::symbol] [--max-bytes 4800]\n"
+        "  python scripts/repo_graph.py [--root <dir>] --slice file::symbol|file::start-end [--max-bytes 3200]\n"
         "  python scripts/repo_graph.py [--root <dir>] --impact <symbol_or_file>\n"
         "  python scripts/repo_graph.py [--root <dir>] --lock-check <W1_files...> -- <W2_files...> [-- <W3_files...> ...]\n"
         "  python scripts/repo_graph.py [--root <dir>] --write-map\n"
@@ -1778,6 +1895,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}\n{_usage()}", file=sys.stderr)
         return 2
 
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if opts["context"] or opts["slice"]:
+        if sum(bool(opts[k]) for k in ("context", "slice", "impact", "lock_check", "write_map",
+                                        "outline", "verify_couplings", "graduate_adr")) != 1:
+            print("Use one context or slice query at a time.", file=sys.stderr)
+            return 2
+        mode = "context" if opts["context"] else "slice"
+        budget = opts["max_bytes"] or (4800 if mode == "context" else 3200)
+        root = opts["root"].resolve()
+        t0 = time.monotonic()
+        output, rc = render_packet(root, opts[mode], mode == "context", budget, use_cache=not opts["no_cache"])
+        print(output)
+        if not rc:
+            data = (output + "\n").encode()
+            _log_metric(root, tool="context", mode=mode, emitted_bytes=len(data),
+                        target=hashlib.sha256(data).hexdigest()[:24],
+                        elapsed_ms=round((time.monotonic() - t0) * 1000))
+        return rc
+
     aux = opts["verify_couplings"] or opts["outline"] or opts["graduate_adr"]
     if opts["help"] or not (opts["impact"] or opts["lock_check"] or opts["write_map"] or aux):
         print(_usage().rstrip())
@@ -1802,7 +1939,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     for out, code in aux_results:
-        print(out)
+        print(_bounded(out, opts["max_bytes"]) if opts["max_bytes"] else out)
         aux_rc = max(aux_rc, code)
     if not (opts["impact"] or opts["lock_check"] or opts["write_map"]):
         return aux_rc
@@ -1814,7 +1951,9 @@ def main(argv: list[str] | None = None) -> int:
     corpus_bytes = graph.corpus_source_bytes()
 
     if opts["impact"]:
-        out = graph.render_impact(opts["impact"])
+        out = graph.render_impact(opts["impact"], compact=bool(opts["max_bytes"]))
+        if opts["max_bytes"]:
+            out = _bounded(out, opts["max_bytes"])
         print(out)
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         target_key, nb_bytes, meta = graph.impact_telemetry_meta(opts["impact"])
