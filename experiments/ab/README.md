@@ -33,17 +33,26 @@ A run counts as solved only if hidden checks pass and the project's own tests pa
 
 ## Run it
 
+With a Google AI plan (Antigravity CLI, `agy`):
+
 ```bash
-python experiments/ab/run.py          # show the plan
-python experiments/ab/run.py check    # test the tasks and the scoring
-python experiments/ab/run.py go --yes # one round: 18 runs
-python experiments/ab/run.py report
+python experiments/ab/run.py --agent antigravity                      # show the plan and your quota, run nothing
+python experiments/ab/run.py go --yes --limit 1 --agent antigravity   # one run
+python experiments/ab/run.py go --yes --agent antigravity             # the rest of the round
+python experiments/ab/run.py report --agent antigravity
 ```
 
-- It needs Claude Code, logged in, and `pytest`. Runs use your plan's quota or API credit. Each one is capped at $1.00 at list price (`--budget`), so one round cannot go far past $18.
-- Use `--rounds 3` to continue later. Finished runs are kept, and an interrupted run picks up where it stopped.
-- `--model haiku` is cheaper and probably makes more mistakes, which leaves more to measure. Each model gets its own results file.
-- Your own settings, plugins and MCP servers are left out. Agents may edit files in a temp folder and run Python and Git there. **That is not a sandbox:** Python can reach the rest of your computer, as in any normal agent session.
+With Claude Code, leave out `--agent antigravity`. `run.py check` tests the tasks and the scoring without any model.
+
+**Start with `--limit 1`.** It shows how much quota one run takes. Look at `notices` in the results file too: if `agy` refused commands the agent needed, fix that before going on.
+
+- You need the CLI, signed in, and `pytest`.
+- **Google:** uses plan quota and never AI credits. It checks your quota before every run and stops below 5%. Runs that stall on empty quota are repeated, not counted as failures. There is no price per run, so compare tokens.
+- **Claude Code:** uses plan quota or API credit, at most $1.00 per run at list price (`--budget`), so one round stays near $18.
+- `--model` picks another model; the defaults are `gemini-helium-high` and `sonnet`. A weaker model probably makes more mistakes, which leaves more to measure. Each agent and model gets its own results file. Do not mix them.
+- Use `--rounds 3` to continue later. Finished runs are kept, and an interrupted round picks up where it stopped.
+- Your own settings, plugins and MCP servers are left out. For Antigravity each run gets an empty home folder. Otherwise a globally installed PromptPrism would reach all three setups.
+- Agents may edit files in a temp folder and run Python and Git there. **That is not a sandbox:** Python can reach the rest of your computer, as in any normal agent session.
 
 ## Decided before seeing results
 
@@ -60,4 +69,4 @@ The report also runs the gate on work done without it. That shows how many real 
 - We wrote the tasks and we wrote PromptPrism. The tasks may suit it without our noticing. Two of them are chosen so the gate cannot help.
 - Six small tasks in one small Python project say little about large projects.
 - The installer leaves placeholders in `AGENTS.md`. This tests a fresh install, not a well-kept one.
-- Only Claude Code is wired up.
+- The Antigravity runner is tested against its documentation and with a fake agent. No real model run has gone through it yet. The empty home folder was tried on Windows only.
