@@ -1,0 +1,13 @@
+# The sample project in experiments/ab imports itself as `shop`.
+[environment]
+extra-paths = ["experiments/ab/repo"]
+
+# Hidden checks call functions and fields the agent under test is asked to add,
+# so they cannot resolve against the starting code.
+[[overrides]]
+include = ["experiments/ab/hidden/**"]
+
+[overrides.rules]
+missing-module-member = "ignore"
+unknown-argument = "ignore"
+missing-attribute = "ignore"

@@ -1,82 +1,48 @@
-# The PromptPrism Thesis: Intent vs. Grounding & Context Quarantine
+# Why PromptPrism checks instead of saves
 
-PromptPrism has two parts:
+## Where it came from
 
-1. **Deterministic checks (default).** The main agent works alone and local Python tools check its work. No model is involved.
-2. **Read-only helpers (opt-in).** On request, one isolated agent grounds a plan or attacks a diff.
+PromptPrism began as a prompt and a set of helper agents. The idea was to give the model less to read, so it would think more clearly and cost less. Along the way it gained small Python tools that check the result.
 
-This document explains why the second part exists. The benefits below are **hypotheses**. They have not been tested with and without PromptPrism, so treat them as reasons to try it, not as results.
+An audit then showed two things. The savings were small: about 260 tokens per test run in this repository, against about 1,200 tokens of instructions. And the checks, which were the more useful part, could report `PASS` when nothing had been checked. Fixing that changed what the project is.
 
----
+## The idea now
 
-## 1. The Two-Axis Split: Human Intent vs. Live Repo Grounding
+**An agent's report about its own work is a claim. Check it with something that is not the agent.**
 
-Most prompting advice conflates two separate problems:
+- **Use plain programs, not another model.** They give the same answer every time, cost no tokens and cannot be talked into agreeing.
+- **Look at the change itself.** The gate compares with the branch point, so committed and deleted files count too.
+- **Say so when nothing was proven.** `UNVERIFIED` is its own result, because "I found nothing" and "I did not look" are different answers.
+- **Keep false alarms rare.** An agent that meets too many false alarms learns to switch the checks off. Ordinary changes that must stay green are part of the test suite.
+- **Test the checker harder than the code it checks.** A wrong `PASS` is worse than no tool, because people stop looking.
 
-| Axis | What It Covers | Who Excels At It |
-|---|---|---|
-| **Axis A — Human Intent** *(WHAT & WHY)* | Product taste, user priorities, trade-offs, aesthetic bar, business ROI (*"no new dependencies"*, *"keep 60 FPS"*, *"cut the cluttered tab"*) | **Human.** No model can read your goals or taste from the code. |
-| **Axis B — Repo Grounding** *(WHERE & WHAT BREAKS)* | Exact file paths, line-level coupling traps, LOC budgets, schema/DOM wire contracts, load-order/TDZ pitfalls, disjoint file locks for parallel workers | **Tools first**, then a read-only agent. |
+## Who does what
 
-It is not that a senior engineer *physically cannot* find hidden cross-file bugs by hand — it is that **no human can audit a 20,000+ line moving codebase in 15 seconds before typing a prompt**.
-
-PromptPrism separates the two:
-- **You** supply the intent, plus a permanent `<= 15`-line `.agents/founder_dna.md` for lasting preferences.
-- **The tools** look up callers, contracts and constraints in the live files.
-
----
-
-## 2. Context Window Quarantine (opt-in)
-
-Exploration costs context: files read while searching stay in the conversation and are sent again on later turns. An isolated helper can do that reading and return a short answer.
-
-Isolation has a price too. The helper starts cold, must re-read what the main agent already knows, and can drop a detail that matters. For most tasks the bounded lookups in `repo_graph.py` are cheaper than a second agent. That is why **SOLO is the default** and helpers run only when you ask.
-
----
-
-## 3. Where grounding should help most
-
-| Your input | Expected benefit of grounding |
+| | Good at |
 |---|---|
-| **No intent** (*"make it better"*) | Asks one question instead of guessing. |
-| **Casual goal** (*"add dark mode, fast search"*) | Probably the largest: the repo holds constraints you did not mention. |
-| **Structured spec** | Moderate: catches stale assumptions and contract drift. |
-| **Line-by-line spec** | Small: you already did the work. |
+| **You** | Goals, taste and trade-offs. No tool can read these from the code. |
+| **The agent** | Finding the place to change and writing the change. |
+| **The tools** | Missed callers, dropped tests, hidden errors, broken contracts between files. |
+| **Your tests** | Whether the program does the right thing. PromptPrism cannot know that. |
 
-### The Crucial Twist: Constraints Scale, Micromanagement Doesn't
-- Adding **implementation micromanagement** upfront hits diminishing returns fast — and can actually *block* a `10× Leap` if you prescribe a suboptimal workaround.
-- Adding **constraints and taste** upfront (*"zero npm deps"*, *"preserve exact DOM IDs"*, *"never break hot-reload order"*) has **high, lasting leverage** — because taste lives in your head, not in the code. That is why `.agents/founder_dna.md` (`<= 15` lines) captures permanent constraints once so every casual prompt inherits them automatically.
+Judging looks and feel in a running app is also yours. It is quick for a person and expensive for an agent.
 
----
+## Helper agents (opt-in)
 
-## 4. Asymmetric Model Routing & Plain-English Directives
+A read-only helper can review a plan or attack a diff in a fresh context. It also starts cold, reads again what the main agent already knows, and can miss a detail that matters. Nobody has measured whether that trade is worth it here, so helpers run only when you ask.
 
-PromptPrism's effectiveness scales with the reasoning quality of the model running the read-only gate — which creates a powerful **cost asymmetry**:
+## What would prove this wrong
 
-- **Best reasoning model at the read-only gate:** Spends a small number of output tokens (~25-line `<PRISM_DIRECTIVE>`) where deep cross-file reasoning actually prevents catastrophic mistakes.
-- **Fast/cheaper models on execution workers:** Once grounded with exact file locks, exact wire contracts, and pre-flight bug warnings, faster workers should need fewer retries.
-- **100% Plain English + Real Code Identifiers:** PromptPrism deliberately avoids invented "token-saving" compression syntaxes or custom shorthand notations that models misparse at scale. It optimizes for **total effective cost per passing build** (input + output + reasoning + retries + human review), not raw prompt byte count.
+These are hypotheses, not results. [The comparison](../experiments/ab/README.md) can sink them:
 
----
+- Agents with PromptPrism solve no more tasks than agents without it.
+- One plain sentence ("run the tests and check every caller") works just as well.
+- The extra cost is larger than the value of the mistakes it prevents.
 
-## 5. Hand-in-Hand Verification: Machine Invariants + Human Eyes
+If the plain sentence wins, the sensible move is to ship the sentence and keep the gate for CI.
 
-Once fast, deterministic CLI gates pass (`python scripts/bb_test.py`, `bb_3d.py --check`, `repo_graph.py --verify-couplings` — **~15 tokens** of stdout), spinning up headless Playwright/browser loops and inspecting multiple mocked PNGs during interactive pairing often burns **5k–40k tokens** to approximate what the human can judge with 100× sharper taste in 5 seconds inside the real app.
+## When not to use it
 
-PromptPrism therefore splits verification along the same **Two-Axis Split**:
-- **Machine keeps (always automated):** Unit/integration tests, CSP/syntax checks, cross-language coupling asserts, and 3D physics/geometry invariants that humans cannot eyeball.
-- **Human takes over (interactive default):** Trying live UI flows and judging layout, feel, and polish via a **3-bullet Human Smoke Checklist** handed back right after `PASS [...]`.
-- **Autonomous `Mode 2b` browser QA (opt-in):** Reserved for unattended runs, explicit user visual-QA requests, or inspecting human-supplied screenshots.
-
----
-
-## 6. When NOT to Use PromptPrism
-
-Credible tools know their boundaries. Skip the helpers (the deterministic checks still apply) when:
-
-- The task is a clear **1–2 file tweak** (typo, copy edit, obvious single-function fix).
-- You already inspected the exact lines and know the exact 3-line diff.
-- You are writing a throwaway 30-line script with no surrounding architecture.
-- You are mid-edit inside a single already-locked file with no cross-module impact.
-
-**Rule of thumb:** Skip PromptPrism for surgical tweaks; invoke it the moment a task spans **3+ files, cross-layer contracts, visual UI states, parallel workers, or a messy 1-sentence goal** where exploration noise or Attempt-1 bugs would otherwise burn your session.
+- Throwaway scripts and one-line edits.
+- Projects without tests. The gate still helps a little, but most of the value is missing.
+- Languages other than Python, JavaScript and TypeScript. Most checks will answer `UNVERIFIED`.

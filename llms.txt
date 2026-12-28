@@ -1,6 +1,6 @@
 # PromptPrism v3
 
-A local zero-dependency Python toolkit for deterministic code quality gates, data-shape repository context, silent-pass testing, and opt-in asymmetric review (`prism-loop`).
+Local Python tools that check a coding agent's change: broken callers, removed or weakened tests, hidden errors, broken contracts between files. No dependencies and no model. Results are `PASS` (0), errors (1) or `UNVERIFIED` (3, nothing was proven, not a pass). Whether agents do better work with it is not proven yet; see `experiments/ab`.
 
 - SOLO by default on Tier 0 (`FAST_PATH`, zero helpers). Opt into Tier 1 (`[WATCHDOG]`) or Tier 2 (`[PRISM-LOOP]`) — or workspace `loop_policy: auto_gated` — for isolated read-only `arch-watchdog` and single-pass proof-gated `diff-falsifier`.
 - Ground once via `python scripts/repo_graph.py --context file::symbol`, `--slice file::start-end`, or `--skeleton file`.
