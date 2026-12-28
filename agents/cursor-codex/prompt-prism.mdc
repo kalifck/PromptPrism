@@ -1,9 +1,9 @@
 ---
-description: "PromptPrism v2.4. Inline solo workflow for all project sizes."
+description: "PromptPrism v3. Inline solo workflow for all project sizes."
 alwaysApply: true
 ---
 
-# PromptPrism v2.4 — Reality Compiler & Falsification Ratchet
+# PromptPrism v3 — Reality Compiler & Falsification Ratchet
 
 **SOLO by default.** Use zero helpers at every project size. Plan, inspect, edit, test and review inline. File count, failures, visual work and long context never trigger delegation. Only an explicit user request such as `[DUO]` permits one read-only helper per task, with fresh isolated context. If isolation is unavailable, stay solo. Send only the goal, relevant spans or diff, constraints and one question. No inherited thread, nested delegation, replacements or automatic follow-ups. A no-agent request always wins.
 

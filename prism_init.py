@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from typing import Any
@@ -58,6 +59,7 @@ SCRIPT_FILES: tuple[tuple[str, str], ...] = (
     ("scripts/repo_graph.py", "scripts/repo_graph.py"),
     ("scripts/bb_test.py", "scripts/bb_test.py"),
     ("scripts/prism_gain.py", "scripts/prism_gain.py"),
+    ("scripts/prism_diff.py", "scripts/prism_diff.py"),
     ("scripts/prism_gate.py", "scripts/prism_gate.py"),
     ("scripts/prism_packet.py", "scripts/prism_packet.py"),
 )
@@ -140,41 +142,6 @@ def _sync_file(
     }
 
 
-def _sync_bytes(
-    src_bytes: bytes,
-    dst: Path,
-    *,
-    allow_overwrite: bool,
-    dry_run: bool,
-    reason_skip: str = "exists (preserved)",
-    executable: bool = False,
-) -> dict[str, str]:
-    if dst.exists():
-        dst_bytes = _read_bytes(dst)
-        if dst_bytes == src_bytes:
-            return {"action": "UNCHANGED", "path": str(dst), "detail": "up-to-date"}
-        if not allow_overwrite:
-            return {"action": "SKIP", "path": str(dst), "detail": reason_skip}
-        action = "UPDATE"
-    else:
-        action = "CREATE"
-
-    if not dry_run:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(src_bytes)
-        if executable and os.name != "nt":
-            try:
-                dst.chmod(0o755)
-            except OSError:
-                pass
-
-    return {
-        "action": f"DRY-RUN {action}" if dry_run else action,
-        "path": str(dst),
-        "detail": f"{len(src_bytes)} bytes",
-    }
-
-
 def _python_cmd() -> str:
     return "python" if os.name == "nt" else "python3"
 
@@ -215,14 +182,32 @@ def _claude_guarded_matchers(entries: list[Any]) -> set[str]:
     return covered
 
 
+def _anchor_claude_guards(entries: list[Any], command: str) -> bool:
+    """Rewrite guards older kits registered with a relative path.
+
+    Hooks run in the session's current directory. From a subfolder Python cannot find a relative
+    script and exits 2, which Claude Code treats as "block this tool call".
+    """
+    changed = False
+    for entry in entries:
+        for hook in (entry.get("hooks") or []) if isinstance(entry, dict) else []:
+            old = hook.get("command") if isinstance(hook, dict) else None
+            if isinstance(old, str) and re.fullmatch(r"python3? \.agents/hooks/prism_guard\.py --harness claude", old):
+                hook["command"] = command
+                changed = True
+    return changed
+
+
 def _merge_claude_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, str]:
+    command = f'{py_cmd} "${{CLAUDE_PROJECT_DIR}}/.agents/hooks/prism_guard.py" --harness claude'
+
     def _guard_entry(matcher: str) -> dict[str, Any]:
         return {
             "matcher": matcher,
             "hooks": [
                 {
                     "type": "command",
-                    "command": f"{py_cmd} .agents/hooks/prism_guard.py --harness claude",
+                    "command": command,
                 }
             ],
         }
@@ -257,8 +242,9 @@ def _merge_claude_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, s
                 "detail": "unexpected PreToolUse schema (preserved)",
             }
 
+        anchored = _anchor_claude_guards(pre_tool, command)
         missing = [m for m in CLAUDE_GUARD_MATCHERS if m not in _claude_guarded_matchers(pre_tool)]
-        if not missing:
+        if not missing and not anchored:
             return {
                 "action": "UNCHANGED",
                 "path": str(dst),
@@ -267,7 +253,7 @@ def _merge_claude_hooks(dst: Path, *, py_cmd: str, dry_run: bool) -> dict[str, s
 
         pre_tool.extend(_guard_entry(m) for m in missing)
         action = "UPDATE"
-        detail = f"merged PreToolUse {'+'.join(missing)} guard"
+        detail = f"merged PreToolUse {'+'.join(missing)} guard" if missing else "anchored guard path to the project root"
     else:
         data = {"hooks": {"PreToolUse": [_guard_entry(m) for m in CLAUDE_GUARD_MATCHERS]}}
         action = "CREATE"
@@ -774,7 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force-scripts",
         action="store_true",
-        help="Overwrite existing scripts/{repo_graph,bb_test,prism_gain,prism_gate,prism_packet}.py if they differ.",
+        help="Overwrite existing scripts/{repo_graph,bb_test,prism_gain,prism_diff,prism_gate,prism_packet}.py if they differ.",
     )
     parser.add_argument(
         "--init-agents",

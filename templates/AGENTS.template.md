@@ -34,6 +34,7 @@
   - Changed-only pass: `python scripts/bb_test.py --changed` -> 1-line `PASS [<summary> | <elapsed>s]`
   - Diff-scoped deterministic gate: `python scripts/prism_gate.py --check --analyzers <files...>`
   - Full suite: `python scripts/bb_test.py`
+  - `UNVERIFIED` (exit 3) means nothing was proven. Report it; never call it a pass.
   - Failure slice: `python scripts/bb_test.py --show "<test_id>" --max-lines 40`
 - **AST Blast-Radius, Stage-0 Packet & Couplings Pre-Flight:**
   - Route check: `python scripts/prism_packet.py --route --phase pre <files...>`

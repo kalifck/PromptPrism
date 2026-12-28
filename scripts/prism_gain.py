@@ -371,7 +371,7 @@ def compute_metrics(
     gate_events = [e for e in events if e.tool == "prism_gate"]
     loop_events = [e for e in events if e.tool == "prism_loop"]
 
-    gate_catches = sum(1 for e in gate_events if e.exit_code and e.exit_code != 0)
+    gate_catches = sum(1 for e in gate_events if e.exit_code == 1)
     watchdog_runs = sum(1 for e in loop_events if e.mode == "watchdog")
     falsifier_runs = sum(1 for e in loop_events if e.mode == "falsifier")
     falsifier_catches = sum(1 for e in loop_events if e.mode == "falsifier" and e.exit_code and e.exit_code != 0)
@@ -847,7 +847,7 @@ def render_terminal(metrics: dict[str, Any]) -> str:
         (
             f"e) {_fmt_int(w['window_tokens'])} Runway     : "
             f"Hard Measured {_fmt_int(w['hard_measured_tokens'])} tok ({w['hard_measured_pct']:.2f}%) | "
-            f"Est. Effective {_fmt_int(w['estimated_effective_tokens'])} tok ({w['estimated_effective_pct']:.2f}%)"
+            f"Unproven AST estimate {_fmt_int(w['estimated_effective_tokens'])} tok ({w['estimated_effective_pct']:.2f}%)"
         ),
     ]
     return "\n".join(lines)
@@ -936,8 +936,8 @@ def render_markdown(metrics: dict[str, Any]) -> str:
             f"({kind_md}) |"
         ),
         (
-            f"| **Estimated Effective Runway** | `{w['estimated_effective_pct']:.2f}%` | "
-            f"`{_fmt_int(w['estimated_effective_tokens'])}` hard + capped 1-hop AST tokens / `{_fmt_int(w['window_tokens'])}` window |"
+            f"| **Unproven AST Estimate** | `{w['estimated_effective_pct']:.2f}%` | "
+            f"`{_fmt_int(w['estimated_effective_tokens'])}` measured + a guess at files the agent might have read / `{_fmt_int(w['window_tokens'])}` window |"
         ),
         "",
         f"<sub>PromptPrism v2 telemetry · {span} · {metrics['total_events']} {ev_lbl} · {metrics['workspaces_count']} workspace(s) · aggregate-only (zero file paths)</sub>",
@@ -1041,6 +1041,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            reconf(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
 

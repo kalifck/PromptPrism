@@ -25,6 +25,7 @@ import prism_gate  # type: ignore[import-not-found]
 import repo_graph  # type: ignore[import-not-found]
 
 SAFETY_RE = re.compile(r"(?:^|/)(?:safety[^/]*|ai_sandbox|verify_export_safety)\.(?:py|js|mjs|ts)$", re.IGNORECASE)
+LAW_RE = re.compile(r"\b(?:DO NOT|MUST|NEVER)\b")
 BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9_./{},-]+\.(?:py|js|mjs|cjs|ts|tsx|json|html|rs|c|cpp|h))`")
 HITL_BLOCK_RE = re.compile(r"<!--\s*@HITL_OVERRIDE:START\s*-->(.*?)<!--\s*@HITL_OVERRIDE:END\s*-->", re.DOTALL)
 
@@ -86,9 +87,8 @@ def compute_route(
         hard = int(cfg["hard_py_loc"] if is_py else cfg["hard_js_loc"])
         delta = 0
         if rel in changes:
-            old_rel = changes[rel].get("old_path")
-            head_src = prism_gate._head_text(root, old_rel, changes[rel]["base_ref"]) if (old_rel and changes[rel].get("base_ref")) else None
-            delta = loc - (len(head_src.splitlines()) if head_src is not None else 0)
+            head_src = prism_gate._head_text(root, changes[rel].get("old_path"), changes[rel].get("base_ref"))
+            delta = loc - len((head_src or "").encode().splitlines())
             if changes[rel].get("untracked"):
                 tier = max(tier, 1)
                 reasons.append(f"new prod module {rel}")
@@ -160,12 +160,19 @@ def _stale_doc_refs(root: Path, agents_text: str) -> list[str]:
         raw = m.group(1).strip()
         for cand in _expand_brace_paths(raw):
             cand = cand.removeprefix("./")
-            if cand in seen or "/" not in cand or cand.startswith("http"):
+            if cand in seen or "/" not in cand:
                 continue
             seen.add(cand)
             if not (root / cand).exists() and not any(ch in cand for ch in ("*", "<", ">")):
                 stale.append(cand)
     return stale[:8]
+
+
+def _agents_digest(text: str) -> str:
+    """Put every hard law first, so cutting the file for size can never drop one silently."""
+    laws = [ln.strip() for ln in text.splitlines() if LAW_RE.search(ln)]
+    rest = "\n".join(ln for ln in text.splitlines() if ln.strip() and not LAW_RE.search(ln))
+    return repo_graph._bounded("\n".join(laws), 3600) + "\n\n" + repo_graph._bounded(rest, 900)
 
 
 def render_packet(root: Path, targets: list[str], *, max_bytes: int = 12_000) -> tuple[str, int]:
@@ -211,7 +218,7 @@ def render_packet(root: Path, targets: list[str], *, max_bytes: int = 12_000) ->
         stale = _stale_doc_refs(root, atxt)
         if stale:
             sections.append("## [STALE_REF] Missing paths cited in AGENTS.md\n" + "\n".join(f"  - {s}" for s in stale))
-        sections.append("## AGENTS.md (bounded)\n" + repo_graph._bounded(atxt.strip(), 1400))
+        sections.append("## AGENTS.md (laws first)\n" + _agents_digest(atxt))
 
     # Couplings + ADRs + 1-hop neighborhood
     couplings = graph.matching_couplings(set(resolved_files))

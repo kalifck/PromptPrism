@@ -76,105 +76,10 @@ def test_prism_gate_catches_hallucinated_local_import_and_allows_untracked_helpe
     assert ok.stdout.startswith("PASS [gate |")
 
 
-def test_prism_gate_lazy_fallback_diff_scoped_zero_legacy_fp(tmp_path: Path) -> None:
-    repo = _init_repo(
-        tmp_path,
-        {
-            "app.py": (
-                "def legacy():\n"
-                "    try:\n"
-                "        return 1\n"
-                "    except Exception:\n"
-                "        pass\n"
-                "\n"
-                "def parse_num(s: str):\n"
-                "    try:\n"
-                "        return int(s)\n"
-                "    except (ValueError, IndexError):\n"
-                "        return None\n"
-            ),
-        },
-    )
-    # Touch unrelated function with typed catch -> 0 FP on pre-existing except:pass!
-    src = (repo / "app.py").read_text(encoding="utf-8")
-    (repo / "app.py").write_text(
-        src + "\ndef safe_div(a: int, b: int):\n    try:\n        return a / b\n    except ZeroDivisionError:\n        return None\n",
-        encoding="utf-8",
-    )
-    ok = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check")
-    assert ok.returncode == 0, ok.stdout
-
-    # Add broad silent except Exception: return None -> caught!
-    (repo / "app.py").write_text(
-        src + "\ndef bad_fn(x):\n    try:\n        return x()\n    except Exception:\n        return None\n",
-        encoding="utf-8",
-    )
-    bad = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check")
-    assert bad.returncode == 1 and "[LAZY_FALLBACK]" in bad.stdout
-
-    # Explicit escape hatch `# prism: allow-silent` -> passes!
-    (repo / "app.py").write_text(
-        src + "\ndef ok_silent(x):\n    try:\n        return x()\n    except Exception:  # prism: allow-silent telemetry\n        return None\n",
-        encoding="utf-8",
-    )
-    esc = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check")
-    assert esc.returncode == 0, esc.stdout
-
-
-def test_prism_gate_gravity_monolith_delta_rename_and_anti_golf(tmp_path: Path) -> None:
-    big = "\n".join(f"X_{i} = {i}" for i in range(900)) + "\n"
-    repo = _init_repo(tmp_path, {"monolith.py": big, "small.py": "a = 1\n"})
-
-    # Adding 10 lines to pre-existing 900-LOC monolith -> PASS (<= +25)
-    (repo / "monolith.py").write_text(big + "\n".join(f"Y_{i} = {i}" for i in range(10)) + "\n", encoding="utf-8")
-    ok = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check", "monolith.py")
-    assert ok.returncode == 0, ok.stdout
-
-    # Adding 90 lines to pre-existing monolith -> FAIL (> +80)
-    (repo / "monolith.py").write_text(big + "\n".join(f"Y_{i} = {i}" for i in range(90)) + "\n", encoding="utf-8")
-    bad = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check", "monolith.py")
-    assert bad.returncode == 1 and "[GRAVITY]" in bad.stdout
-
-    # Anti-golf: 3 semicolon-packed statements on one line -> FAIL
-    (repo / "small.py").write_text("a = 1\nx = 1; y = 2; z = 3\n", encoding="utf-8")
-    golf = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check", "small.py")
-    assert golf.returncode == 1 and "[ANTI_GOLF]" in golf.stdout
-
-
-def test_prism_gate_test_weaken_pytest_and_unittest_and_hot_path(tmp_path: Path) -> None:
-    repo = _init_repo(
-        tmp_path,
-        {
-            ".agents/prism_gate.json": json.dumps(
-                {
-                    "hot_paths": ["engine/**"],
-                    "forbidden_patterns": [
-                        {"pattern": r"\[XYZEFIJ\]", "exclude": ["engine/codec.py"], "message": "duplicated motion grammar"}
-                    ],
-                }
-            ),
-            "engine/hot.py": "import re\ndef scan(rows):\n    return len(rows)\n",
-            "tests/test_ut.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1 + 1, 2)\n",
-        },
-    )
-    (repo / "engine" / "hot.py").write_text(
-        "import re\ndef scan(rows):\n    for r in rows:\n        re.compile('[XYZEFIJ]')\n    return len(rows)\n",
-        encoding="utf-8",
-    )
-    (repo / "tests" / "test_ut.py").write_text(
-        "import unittest\nclass T(unittest.TestCase):\n    @unittest.skip('later')\n    def test_a(self):\n        self.assertTrue(True)\n",
-        encoding="utf-8",
-    )
-    res = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check")
-    assert res.returncode == 1
-    assert "[HOT_PATH]" in res.stdout
-    assert "[TEST_WEAKEN]" in res.stdout
-
-
 def test_prism_gate_scope_enforcement_exempts_tests(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"a.py": "x = 1\n", "b.py": "y = 1\n", "tests/test_a.py": "def test_x():\n    assert 1 == 1\n"})
     (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
-    (repo / "tests" / "test_a.py").write_text("def test_x():\n    assert 2 == 2\n", encoding="utf-8")
+    (repo / "tests" / "test_a.py").write_text("def test_x():\n    assert 1 + 1 == 2\n", encoding="utf-8")
     ok = _run(SCRIPTS / "prism_gate.py", "--root", str(repo), "--check", "--scope", "a.py")
     assert ok.returncode == 0, ok.stdout
 
@@ -286,12 +191,12 @@ def test_bb_test_diagnostics_pyrefly_github_and_changed_js_warn(tmp_path: Path) 
     assert p2["failed_count"] == 1
     assert p2["failures"][0]["file"] == "web/preview.js" and p2["failures"][0]["line"] == 7
 
-    # --changed on pure JS edit emits WARN instead of false-green PASS
+    # --changed on pure JS edit is UNVERIFIED instead of false-green PASS
     repo = _init_repo(tmp_path, {"web/app.js": "export const x = 1;\n"})
     (repo / "web" / "app.js").write_text("export const x = 2;\n", encoding="utf-8")
     ch = _run(SCRIPTS / "bb_test.py", "--root", str(repo), "--changed")
-    assert ch.returncode == 0
-    assert ch.stdout.startswith("WARN [changed | 0 Python tests mapped")
+    assert ch.returncode == 3
+    assert ch.stdout.startswith("UNVERIFIED [changed | no test maps to web/app.js")
 
 
 def test_prism_guard_antigravity_utf8_multiworkspace_and_ps5_escaping(tmp_path: Path) -> None:

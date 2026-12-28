@@ -18,6 +18,15 @@ SOLO is the default on routine edits (`TIER0_FAST_PATH`). The main assistant pla
    python scripts/bb_test.py --changed
    python scripts/repo_graph.py --verify-couplings --check-refs
    ```
+   Both tools compare against the branch point with `origin/main`, `main` or `master`, so committed work is still checked. Override with `--base <ref>` / `--changed-base <ref>`.
+
+   | Exit | Meaning |
+   |---|---|
+   | 0 `PASS` | The checks ran and found nothing. |
+   | 1 | A check failed. |
+   | 3 `UNVERIFIED` | The tool could not check: no changes, unknown base ref, broken config, crashed analyzer, all tests skipped, or no test maps to the change. Never treat this as a pass. |
+
+   If you deliberately remove tests, pass `--allow-test-removal` and say why in the commit.
 4. Inspect failures with `python scripts/bb_test.py --show 1 --max-lines 24`. Run `/baton` before `/compact`.
 
 ## Tier 1 & Tier 2 — Opt-in Asymmetric Review Loop (`prism-loop`)

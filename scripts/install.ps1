@@ -73,6 +73,13 @@ function Install-PrismFile {
     Write-Host "[OK]   Installed: $DstAbs" -ForegroundColor Green
 }
 
+# Every prompt below tells the agent to run these tools, so they always come along.
+if ($All -or $Antigravity -or $Claude -or $OpenCode -or $Cursor) {
+    foreach ($tool in "repo_graph", "bb_test", "prism_gain", "prism_diff", "prism_gate", "prism_packet") {
+        Install-PrismFile "scripts\$tool.py" (Join-Path $DestRoot "scripts\$tool.py") -NoOverwrite
+    }
+}
+
 if ($All -or $Antigravity) {
     Install-PrismFile "agents\antigravity\plugin.json" (Join-Path $DestRoot ".agents\plugins\prompt-prism\plugin.json")
     Install-PrismFile "agents\antigravity\hooks.json" (Join-Path $DestRoot ".agents\plugins\prompt-prism\hooks.json")

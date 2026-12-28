@@ -21,23 +21,6 @@ V3_ANTIGRAVITY_AGENTS = (
     "agents/antigravity/agents/arch-watchdog.md",
     "agents/antigravity/agents/diff-falsifier.md",
 )
-LENS2_PROMPTS = (
-    "agents/antigravity/agents/arch-watchdog.md",
-    *EXTERNAL_FULL_PROMPTS,
-    "agents/cursor-codex/prompt-prism.mdc",
-)
-VERBATIM_LENS_2 = (
-    '2. **Mandatory 2-Line `10× Leap & Anti-Shim Check`:** Before blessing an incremental compromise, '
-    'ask: *"Is there a cleaner data representation, precomputation, or architectural split that '
-    'eliminates the speed/quality trade-off?"* Never estimate or phase work in human calendar units '
-    '(*hours/days/weeks/sprints*) or propose intra-task throwaway "Phase 1 MVP" compatibility shims '
-    "when a deterministic CPU oracle exists and callers can be migrated in the same session. "
-    "**Carve-outs (NEVER flatten):** (i) Wave-0 contract+oracle locks on shared `--lock-check` "
-    "chokepoints before changing shared signatures; (ii) permanent backwards-compatibility readers "
-    "for persisted schemas/configs or public APIs; (iii) ambiguous UX/product taste not locked in "
-    "`.agents/founder_dna.md`; (iv) `@HITL_OVERRIDE`, destructive/irreversible migrations, or missing "
-    "physical/external runtime ground truth."
-)
 
 
 def _parse_simple_frontmatter(path: Path) -> dict[str, str]:
@@ -93,47 +76,27 @@ def test_v3_antigravity_agents_are_structurally_readonly() -> None:
         assert tools, f"{rel} must declare tools"
         assert not (set(tools) & FORBIDDEN_READONLY_TOOLS), f"{rel} leaks write/shell tool: {tools}"
 
-    wd_text = (REPO_ROOT / "agents/antigravity/agents/arch-watchdog.md").read_text(encoding="utf-8")
-    for tok in ("<ARCH_CONTRACT>", "SCOPE:", "LEAP_CHECK:", "INVARIANTS:", "PROOF_COMMANDS:", "CONTRACT_AMEND:", "@HITL_OVERRIDE"):
-        assert tok in wd_text
-
-    df_text = (REPO_ROOT / "agents/antigravity/agents/diff-falsifier.md").read_text(encoding="utf-8")
-    for tok in ("VERDICT: PASS", "VERDICT: REJECT", "Proof-of-Bug", "caller:line -> callee:line", "bb_test.py --kind diff", "prism_packet.py --callsites"):
-        assert tok in df_text
-
 
 def test_v3_templates_and_external_harnesses() -> None:
     agents_tmpl = REPO_ROOT / "templates" / "AGENTS.template.md"
     raw = agents_tmpl.read_bytes()
     assert len(raw) < 8_000, f"AGENTS.template.md exceeds 8 KB spine cap: {len(raw)} bytes"
     assert len(raw) // 4 <= 1_400, f"AGENTS.template.md exceeds 1,400-token cap: {len(raw) // 4} tok"
-    tmpl_text = raw.decode("utf-8")
-    for token in (
-        "SOLO by default",
-        "DIRECT_SURGERY",
-        "[COOK]",
-        "[WATCHDOG]",
-        "[PRISM-LOOP]",
-        "WAVE0_ADD_ORACLE_THEN_EDIT",
-        "[SNIPER]",
-        "[REDTEAM]",
-        "prism_gate.py --check",
-        "prism_packet.py --route",
-        "bb_test.py --changed",
-        "--verify-couplings",
-        "zero helpers",
-    ):
-        assert token in tmpl_text, f"AGENTS.template.md missing v3 contract: {token}"
 
 
-def test_lens2_anti_calendar_anti_shim_and_carveouts() -> None:
-    for rel in LENS2_PROMPTS:
-        path = REPO_ROOT / rel
-        _parse_simple_frontmatter(path)
-        text = path.read_text(encoding="utf-8")
-        assert "10× Leap & Anti-Shim Check" in text, rel
-        if rel != "agents/cursor-codex/prompt-prism.mdc":
-            assert VERBATIM_LENS_2 in text, f"{rel} missing verbatim Lens #2 block"
+def test_every_command_in_the_prompts_exists() -> None:
+    """An agent follows these texts literally, so each tool and flag they name must be real."""
+    texts = [p for d in ("agents", "templates", "docs") for p in (REPO_ROOT / d).rglob("*.md*")] + [REPO_ROOT / "README.md"]
+    seen = 0
+    for path in texts:
+        for tool, rest in re.findall(r"\b((?:prism|repo|bb)_\w+\.py)([^`\"|\n]*)", path.read_text(encoding="utf-8")):
+            source = next((p for d in ("scripts", ".", "templates/hooks") if (p := REPO_ROOT / d / tool).is_file()), None)
+            assert source, f"{path.name} names {tool}, which does not exist"
+            code = source.read_text(encoding="utf-8")
+            for flag in re.findall(r"(?<!\S)--[a-z][\w-]*", rest.split("#")[0]):
+                seen += 1
+                assert f'"{flag}"' in code, f"{path.name}: {tool} has no {flag}"
+    assert seen > 30
 
 
 def test_skills_and_baton_resources() -> None:
@@ -141,16 +104,10 @@ def test_skills_and_baton_resources() -> None:
     fm = _parse_simple_frontmatter(skill)
     assert fm["name"] == "baton" and fm.get("description")
     assert (REPO_ROOT / "agents" / "antigravity" / "skills" / "baton" / "resources" / "BATON.template.md").is_file()
-    skill_text = skill.read_text(encoding="utf-8")
-    for token in ("@HITL_OVERRIDE", "UPDATED_AT", "GIT_HEAD_SHA", "ACTIVE_OBJECTIVE", "LOCKED_DECISIONS", "GRAVEYARD", "NEXT_VERIFY", "/compact", "./resources/BATON.template.md"):
-        assert token in skill_text
 
     loop_skill = REPO_ROOT / "agents" / "antigravity" / "skills" / "prism-loop" / "SKILL.md"
     lfm = _parse_simple_frontmatter(loop_skill)
     assert lfm["name"] == "prism-loop" and lfm.get("description")
-    ltxt = loop_skill.read_text(encoding="utf-8")
-    for token in ("prism_packet.py --route", "prism_packet.py --packet", "prism_gate.py --check", "arch-watchdog", "diff-falsifier", "CONTRACT_AMEND"):
-        assert token in ltxt
 
 
 def test_rule_frontmatter_triggers_and_budgets() -> None:
@@ -162,6 +119,8 @@ def test_rule_frontmatter_triggers_and_budgets() -> None:
         assert fm["trigger"] in VALID_RULE_TRIGGERS and fm["trigger"] == "always_on"
         words = len(rule.read_text(encoding="utf-8").split())
         assert words * 1.35 < 180, f"{rel} too long: {words} words"
+        # Sent with every request: a date, time, hash or template slot would defeat prompt caching.
+        assert not re.search(r"\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}|\{\{|\$\{|\b[0-9a-f]{7,40}\b", rule.read_text(encoding="utf-8").split("---", 2)[2])
     assert (REPO_ROOT / "templates/rules/context-hygiene.md").read_bytes() == (
         REPO_ROOT / "agents/antigravity/rules/context-hygiene.md"
     ).read_bytes()

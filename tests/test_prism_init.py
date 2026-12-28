@@ -296,7 +296,7 @@ def test_with_hooks_is_strictly_opt_in_and_honors_dry_run(tmp_path: Path) -> Non
     assert pre_tool[0]["hooks"][0]["type"] == "command"
     assert (
         pre_tool[0]["hooks"][0]["command"]
-        == f"{expected_py} .agents/hooks/prism_guard.py --harness claude"
+        == f'{expected_py} "${{CLAUDE_PROJECT_DIR}}/.agents/hooks/prism_guard.py" --harness claude'
     )
     assert pre_tool[1]["hooks"][0]["command"] == pre_tool[0]["hooks"][0]["command"]
 
@@ -710,7 +710,7 @@ def test_claude_hooks_per_matcher_upgrade_of_bash_only_install(tmp_path: Path) -
     repo = tmp_path / "legacy_hooks"
     (repo / ".claude").mkdir(parents=True)
     expected_py = "python" if os.name == "nt" else "python3"
-    guard_cmd = f"{expected_py} .agents/hooks/prism_guard.py --harness claude"
+    guard_cmd = f'{expected_py} "${{CLAUDE_PROJECT_DIR}}/.agents/hooks/prism_guard.py" --harness claude'
     legacy = {
         "hooks": {
             "PreToolUse": [

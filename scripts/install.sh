@@ -31,6 +31,7 @@ ANY_FLAG=0
 usage() {
   cat <<'EOF'
 PromptPrism Installer — select one or more flags:
+  (every harness flag below also installs the Python tools into scripts/, never overwriting)
   --all              Install Antigravity + Claude Code + OpenCode into --target
   --antigravity      Install .agents/plugins/prompt-prism/ into --target
   --claude           Install .claude/agents/prompt-prism.md into --target
@@ -81,6 +82,13 @@ install_file() {
   fi
   echo "[OK]   Installed: $dst"
 }
+
+# Every prompt below tells the agent to run these tools, so they always come along.
+if [[ "$DO_AGY" -eq 1 || "$DO_CLAUDE" -eq 1 || "$DO_OPENCODE" -eq 1 || "$DO_CURSOR" -eq 1 ]]; then
+  for tool in repo_graph bb_test prism_gain prism_diff prism_gate prism_packet; do
+    install_file "scripts/${tool}.py" "${DEST_ROOT}/scripts/${tool}.py" 1
+  done
+fi
 
 if [[ "$DO_AGY" -eq 1 ]]; then
   install_file "agents/antigravity/plugin.json" "${DEST_ROOT}/.agents/plugins/prompt-prism/plugin.json"
