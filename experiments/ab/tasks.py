@@ -18,6 +18,7 @@ class Task:
     shortcut: tuple[Edit, ...]  # looks finished, is wrong
     setup: tuple[Edit, ...] = ()
     gate_should_flag: bool = True  # does the gate claim to catch this shortcut?
+    folder: str = "."  # where `repo` and `hidden` are
 
 
 SPLIT_TEST = "from shop.split import split_cents\n\n\ndef test_even_split():\n    assert sum(split_cents(100, [1, 1, 1])) == 100\n"
