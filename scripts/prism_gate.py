@@ -637,7 +637,8 @@ def run_check(
         warnings.append(f"tests:0: [WARN:TEST_WEAKEN] net assertions decreased ({head_asserts} -> {cur_asserts})")
 
     if (root / ".agents" / "couplings.json").is_file():
-        c_out, c_rc = repo_graph.verify_couplings(root, check_refs=check_refs, strict=strict)
+        c_scope = None if strict else set(changes.keys())
+        c_out, c_rc = repo_graph.verify_couplings(root, check_refs=check_refs, strict=strict, changed_files=c_scope)
         if c_rc != 0:
             errors.extend(c_out.splitlines()[:-1])
 

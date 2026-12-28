@@ -152,10 +152,14 @@ RE_JS_EXPORT_CONST = re.compile(
 )
 
 
+_JS_REGEX_PREV = frozenset("=(:,[!&|?{};~+-*%^<>")
+
+
 def _strip_js_comments_strings(source: str) -> str:
-    """Linear-time JS comment and string-literal stripper (zero regex backtracking)."""
+    """Linear-time JS comment, regex-literal, and string-literal stripper (zero backtracking)."""
     out: list[str] = []
     i, n = 0, len(source)
+    prev_sig = ""
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
@@ -172,20 +176,57 @@ def _strip_js_comments_strings(source: str) -> str:
                 i += 1
             i = min(n, i + 2)
             out.append(" ")
+        elif ch == "/" and (not prev_sig or prev_sig in _JS_REGEX_PREV):
+            j = i + 1
+            in_cls = False
+            closed = False
+            while j < n and source[j] != "\n":
+                c = source[j]
+                if c == "\\" and j + 1 < n and source[j + 1] != "\n":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_cls = True
+                elif c == "]" and in_cls:
+                    in_cls = False
+                elif c == "/" and not in_cls:
+                    closed = True
+                    j += 1
+                    while j < n and source[j].isalpha():
+                        j += 1
+                    break
+                j += 1
+            if closed:
+                out.append(" ")
+                prev_sig = ")"
+                i = j
+            else:
+                out.append(ch)
+                prev_sig = ch
+                i += 1
         elif ch in ("'", '"', "`"):
             q = ch
             out.append(" ")
             i += 1
             while i < n and source[i] != q:
                 if source[i] == "\\" and i + 1 < n:
+                    if source[i + 1] == "\n":
+                        out.append("\n")
                     i += 2
                     continue
                 if source[i] == "\n":
                     out.append("\n")
+                    if q != "`":
+                        i += 1
+                        break
                 i += 1
-            i = min(n, i + 1)
+            else:
+                i = min(n, i + 1)
+            prev_sig = ")"
         else:
             out.append(ch)
+            if not ch.isspace():
+                prev_sig = ch
             i += 1
     return "".join(out)
 
@@ -1720,6 +1761,7 @@ def verify_couplings(
     *,
     check_refs: bool = False,
     strict: bool = False,
+    changed_files: set[str] | None = None,
 ) -> tuple[str, int]:
     """Execute couplings.json `asserts` (plus optional file/symbol ref checks). Returns (output, exit_code)."""
     t0 = time.perf_counter()
@@ -1755,6 +1797,7 @@ def verify_couplings(
             file_syms[rel] = _extract_file_symbols_local(rel, txt) if txt is not None else set()
         return file_syms[rel]
 
+    scope_refs = changed_files is not None and ".agents/couplings.json" not in changed_files
     for it in entries:
         sev = str(it.get("severity") or "").lower()
         if sev == "critical" and not (it.get("asserts") or []):
@@ -1763,6 +1806,14 @@ def verify_couplings(
             continue
         src = _norm_rel(str(it.get("source") or it.get("from") or ""), root)
         dst = _norm_rel(str(it.get("target") or it.get("to") or ""), root)
+        if scope_refs and changed_files is not None:
+            touched = any(
+                (ep and (_glob_match(cf, ep) or cf == ep))
+                for cf in changed_files
+                for ep in (src, dst)
+            )
+            if not touched:
+                continue
         for endpoint in (src, dst):
             if endpoint and not _path_or_glob_exists(root, endpoint):
                 errors.append(f"{endpoint}:0: [COUPLING] missing path in .agents/couplings.json")

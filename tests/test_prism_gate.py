@@ -195,7 +195,10 @@ def test_repo_graph_js_unique_global_bridge_and_verify_couplings_refs(tmp_path: 
         encoding="utf-8",
     )
     (tmp_path / "ui" / "viewer.js").write_text(
-        "class GcodeViewer3D {\n  loadSctjBuffer(buf) { return buf; }\n}\n", encoding="utf-8"
+        "const esc = s => String(s).replace(/\"/g, '&quot;');\n"
+        "window.StudioDesign = (function () { return {}; })();\n"
+        "class GcodeViewer3D {\n  loadSctjBuffer(buf) { return buf; }\n}\n",
+        encoding="utf-8",
     )
     (tmp_path / "ui" / "hud.js").write_text(
         "function boot() { const v = new GcodeViewer3D(); return SafetyGate.check(v); }\n", encoding="utf-8"
@@ -215,7 +218,7 @@ def test_repo_graph_js_unique_global_bridge_and_verify_couplings_refs(tmp_path: 
                         "target": "shared/safety.js",
                         "kind": "gpu_buffer",
                         "severity": "critical",
-                        "symbols": ["GcodeViewer3D", "loadSctjBuffer", "SafetyGate"],
+                        "symbols": ["GcodeViewer3D", "loadSctjBuffer", "StudioDesign", "SafetyGate"],
                         "asserts": [
                             {
                                 "name": "viewer_exists",
