@@ -11,6 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import prism_diff  # noqa: E402
 import prism_gate  # noqa: E402
 
 OPEN = '    with Path(path).open("w", encoding="utf-8") as file:\n'
@@ -71,3 +72,13 @@ def test_a_narrowed_check_knows_the_other_file_changed_too(tmp_path: Path) -> No
 def test_many_places_stay_short(tmp_path: Path) -> None:
     found = check(tmp_path, {f"{n}.py": SAVE for n in "abcdef"}, {"a.py": FIXED})
     assert len(found) == 4 and found[-1].endswith("and 2 more file(s)")
+
+
+def test_numbers_and_brackets_alone_are_not_a_copy() -> None:
+    assert prism_diff._token_runs("a[0] = b[1]") == {}
+    assert list(prism_diff._token_runs("\na[0] = b[_c]").values()) == [2]
+
+
+def test_three_places_are_all_named(tmp_path: Path) -> None:
+    found = check(tmp_path, {f"{n}.py": SAVE for n in "abcd"}, {"a.py": FIXED})
+    assert [w[:4] for w in found] == ["b.py", "c.py", "d.py"]

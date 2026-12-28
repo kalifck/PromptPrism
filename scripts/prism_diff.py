@@ -368,12 +368,12 @@ def _token_runs(source: str) -> dict[tuple[str, ...], int]:
     """Every run of tokens inside one line -> the first line that has it."""
     runs: dict[tuple[str, ...], int] = {}
     for no, line in enumerate(source.splitlines(), 1):
-        if len(line) > 1000 or _ORDINARY.match(line):
+        if _ORDINARY.match(line):
             continue
-        toks = re.findall(r"\w+|[^\w\s]", _TRAILING_COMMENT.sub("", line))
+        toks = re.findall(r"\w+|[^\w\s]", _TRAILING_COMMENT.sub("", line[:1000]))
         for i in range(len(toks) - SAME_CODE_TOKENS + 1):
             run = tuple(toks[i : i + SAME_CODE_TOKENS])
-            if sum(t[0].isalpha() or t[0] == "_" for t in run) >= 3:
+            if sum(map(str.isidentifier, run)) >= 3:
                 runs.setdefault(run, no)
     return runs
 
@@ -403,9 +403,8 @@ def find_same_code(root: Path, diff: Diff, touched: set[str]) -> list[str]:
         if not _is_product(rel) or rel in touched or not (root / rel).is_file():
             continue
         text = (root / rel).read_text(encoding="utf-8", errors="replace")
-        if not any(w in text for w in words):
-            continue
-        hits = [(no, gone[run]) for run, no in _token_runs(text).items() if run in gone]
+        runs = _token_runs(text) if any(w in text for w in words) else {}  # splitting every file is slow
+        hits = [(no, gone[run]) for run, no in runs.items() if run in gone]
         if hits:
             no, source = min(hits)
             found.append(f"{rel}:{no}: [WARN:SAME_CODE] still has code you replaced in {source}: `{text.splitlines()[no - 1].strip()[:90]}`. Same problem here? Fix it or say why not")
