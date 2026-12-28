@@ -1,11 +1,11 @@
-# The sample project in experiments/ab imports itself as `shop`.
+# The sample projects in experiments/ab import themselves as `shop` and `farm`.
 [environment]
-extra-paths = ["experiments/ab/repo"]
+extra-paths = ["experiments/ab", "experiments/ab/repo", "experiments/ab/hard/repo"]
 
 # Hidden checks call functions and fields the agent under test is asked to add,
 # so they cannot resolve against the starting code.
 [[overrides]]
-include = ["experiments/ab/hidden/**"]
+include = ["experiments/ab/hidden/**", "experiments/ab/hard/hidden/**"]
 
 [overrides.rules]
 missing-module-member = "ignore"

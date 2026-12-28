@@ -18,8 +18,38 @@ import run  # noqa: E402
 BY_NAME = {t.name: t for t in run.TASKS}
 
 
-def test_hidden_checks_accept_good_work_and_reject_shortcuts() -> None:
-    assert subprocess.run([sys.executable, str(AB / "run.py"), "check"], capture_output=True).returncode == 0
+@pytest.mark.parametrize("tasks", list(run.SETS))
+def test_hidden_checks_accept_good_work_and_reject_shortcuts(tasks: str) -> None:
+    done = subprocess.run([sys.executable, str(AB / "run.py"), "check", "--tasks", tasks], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout
+
+
+def test_the_starting_project_of_the_hard_tasks_is_green() -> None:
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=AB / "hard" / "repo", capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout
+
+
+def test_a_price_rewrite_does_not_pass_the_cents_task(tmp_path: Path) -> None:
+    """Rounding the lines inside the quote and adding them up looks consistent, but breaks the promised price."""
+    task = next(t for t in run.SETS["hard"] if t.name == "cents")
+    start = run.prepare(tmp_path / "ws", task, "plain")
+    old = "    return Quote(tuple(lines), round_cents(sum(amount for _, amount in lines)))"
+    new = "    whole = [(label, float(round_cents(amount))) for label, amount in lines]\n    return Quote(tuple(whole), int(sum(amount for _, amount in whole)))"
+    run.apply_edits(tmp_path / "ws", (("farm/quoting/quote.py", old, new),))
+    assert run.score(tmp_path / "ws", task, start)["hidden_ok"] is False
+
+
+def test_screening_is_plain_only_and_kept_apart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr(run, "go", lambda *a: calls.append(a) or 0)
+    for extra in (["--screen"], ["--only", "rush", "cents"]):
+        monkeypatch.setattr(sys, "argv", ["run.py", "go", "--yes", "--tasks", "hard", *extra])
+        assert run.main() == 0
+    (screen_file, screened, *_), (file, compared, *_) = calls
+    assert (screen_file.name, file.name) == ("screen-hard-claude-sonnet.jsonl", "hard-claude-sonnet.jsonl")
+    assert len(screened) == 8 and {arm for _, arm, _ in screened} == {"plain"}
+    assert {(t.name, arm) for t, arm, _ in compared} == {(t, a) for t in ("rush", "cents") for a in run.ARMS}
 
 
 def test_nothing_runs_without_yes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -139,6 +169,6 @@ def test_tokens_are_reported_when_there_is_no_price() -> None:
 def test_uncertainty_and_ceiling_are_reported() -> None:
     low, high = run.interval(6, 6)
     assert 0.60 < low < 0.62 and high == pytest.approx(1)
-    rows = [{"task": "note", "arm": "plain", "round": 1, "solved": True, "gate_exit": 0, "seconds": 1}]
-    assert "too easy to show a benefit" in run.report(rows)
+    rows = [{"task": t.name, "arm": "plain", "round": 1, "solved": True, "gate_exit": 0, "seconds": 1} for t in run.TASKS]
+    assert "too easy to show a benefit" in run.report(rows) and "too easy" not in run.report(rows[:1])
     assert run.report([]) == "No finished runs yet."

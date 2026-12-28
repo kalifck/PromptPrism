@@ -1,6 +1,6 @@
 # Does PromptPrism help? A small test
 
-**Status: ready, not run.** Nothing here has used a model yet.
+**Status: rehearsed.** Six runs of the easy tasks with Gemini Helium (High): all solved, with and without PromptPrism. Those tasks are too easy, so there is now a harder set. It has not been run.
 
 ## The question
 
@@ -16,7 +16,7 @@ The same agent does the same six tasks in three setups. Only the instructions di
 
 `reminder` is the important one. If a sentence does as well as six tools, the tools are not what helped.
 
-## The tasks
+## The easy tasks
 
 The project is a small Python shop with a few parts its tests do not cover, as in real projects.
 
@@ -28,6 +28,40 @@ The project is a small Python shop with a few parts its tests do not cover, as i
 | `coupons`: remove a feature | Something still imports it | Yes, but it also complains about the tests you were asked to remove |
 | `note`: add a field | Old saved files no longer load | No |
 | `badrows`: skip bad rows | Every error is hidden, not just bad numbers | Yes |
+
+## The hard tasks
+
+A bigger made-up project: a 3D-print farm with G-code, quotes, a printer queue and saved files. Each request is short, as people really write them. The places it affects are not listed.
+
+| Task | What is easy to miss | Can the gate see it? |
+|---|---|---|
+| `relative`: G-code with relative extrusion | Four measurements are wrong, not one | No |
+| `inches`: G-code in inches | A function that edits files in millimetres | No |
+| `rush`: rush jobs | Saved files, the price cache | No |
+| `volume`: rename a discount | Old files, and names customers read | No |
+| `cancel`: cancel a job | Five places decide what "finished" means | No |
+| `cents`: lines that don't add up | The total is a promise (see the project's docs) and the web page has the same bug | No |
+| `sms`: remove a channel | Another module uses a helper from the deleted file | Yes |
+| `safesave`: survive a power cut | A second file is saved the same way | No |
+
+The gate alone can catch only one of these shortcuts. If PromptPrism helps here, it is mostly by making the agent look for what else is affected and test it.
+
+**First find out which tasks are hard enough,** using `plain` only:
+
+```bash
+python experiments/ab/run.py go --yes --tasks hard --screen --rounds 3 --agent antigravity   # 24 runs
+python experiments/ab/run.py report --tasks hard --screen --agent antigravity
+```
+
+Keep every task that `plain` fails at least once in three. Then compare all setups on those tasks, with `--only` instead of `--screen`:
+
+```bash
+python experiments/ab/run.py go --yes --tasks hard --only TASK TASK --rounds 3 --agent antigravity
+```
+
+Screening runs are saved apart and never count in the comparison. A task picked because it just failed tends to look easier the next time, so mixing them would make `plain` look worse than it is.
+
+## Scoring
 
 A run counts as solved only if hidden checks pass and the project's own tests pass. The agent never sees the hidden checks. The gate does not decide who wins, because that would be PromptPrism grading itself.
 
@@ -67,6 +101,6 @@ The report also runs the gate on work done without it. That shows how many real 
 ## Weak spots
 
 - We wrote the tasks and we wrote PromptPrism. The tasks may suit it without our noticing. Two of them are chosen so the gate cannot help.
-- Six small tasks in one small Python project say little about large projects.
+- Fourteen tasks in two made-up Python projects say little about large projects.
 - The installer leaves placeholders in `AGENTS.md`. This tests a fresh install, not a well-kept one.
 - The Antigravity runner has had one real run, a rehearsal that `agy` ended early over a refused command. It is not counted. The empty home folder was tried on Windows only.

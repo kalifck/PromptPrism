@@ -38,8 +38,10 @@ KIT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 from tasks import TASKS, Edit, Task  # type: ignore[import-not-found]  # noqa: E402
+import tasks_hard  # type: ignore[import-not-found]  # noqa: E402
 
 RESULTS = HERE / "results"
+SETS: dict[str, tuple[Task, ...]] = {"easy": TASKS, "hard": tasks_hard.TASKS}
 ARMS = {
     "plain": "no instructions",
     "reminder": "one sentence: run the tests and check callers",
@@ -75,7 +77,7 @@ def apply_edits(root: Path, edits: tuple[Edit, ...]) -> None:
 
 def prepare(ws: Path, task: Task, arm: str, agent: str = "claude") -> str:
     """Create the starting repository and return its commit."""
-    shutil.copytree(HERE / "repo", ws, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    shutil.copytree(HERE / task.folder / "repo", ws, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
     apply_edits(ws, task.setup)
     if arm == "reminder":
         (ws / INSTRUCTIONS[agent]).write_text(REMINDER, encoding="utf-8")
@@ -97,7 +99,7 @@ def score(ws: Path, task: Task, start: str) -> dict[str, Any]:
     """Judge the finished work. The gate is recorded for every arm, but it never decides success."""
     pytest = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     with tempfile.TemporaryDirectory() as tmp:
-        hidden = Path(shutil.copy(HERE / "hidden" / f"{task.name}.py", Path(tmp) / f"test_hidden_{task.name}.py"))
+        hidden = Path(shutil.copy(HERE / task.folder / "hidden" / f"{task.name}.py", Path(tmp) / f"test_hidden_{task.name}.py"))
         hidden_ok = sh([*pytest, "--rootdir", tmp, str(hidden)], ws, PYTHONPATH=str(ws)).returncode == 0
     own_ok = sh([*pytest, "tests"], ws).returncode == 0
     gate = sh([sys.executable, str(KIT / "scripts" / "prism_gate.py"), "--root", str(ws), "--check", "--base", start], ws)
@@ -228,12 +230,12 @@ def load(path: Path) -> list[dict[str, Any]]:
     return [r for r in rows if "error" not in r]
 
 
-def pending(rows: list[dict[str, Any]], arms: list[str], rounds: int) -> list[tuple[Task, str, int]]:
+def pending(rows: list[dict[str, Any]], arms: list[str], rounds: int, tasks: tuple[Task, ...] = TASKS) -> list[tuple[Task, str, int]]:
     """Rounds in order, shuffled inside each round, so a slow day or a model change hits every arm alike."""
     done = {(r["task"], r["arm"], r["round"]) for r in rows}
     out: list[tuple[Task, str, int]] = []
     for n in range(1, rounds + 1):
-        block = [(t, a, n) for t in TASKS for a in arms]
+        block = [(t, a, n) for t in tasks for a in arms]
         random.Random(n).shuffle(block)
         out += [b for b in block if (b[0].name, b[1], b[2]) not in done]
     return out
@@ -271,7 +273,7 @@ def interval(k: int, n: int) -> tuple[float, float]:
     return (mid - half) / (1 + z * z / n), (mid + half) / (1 + z * z / n)
 
 
-def report(rows: list[dict[str, Any]]) -> str:
+def report(rows: list[dict[str, Any]], tasks: tuple[Task, ...] = TASKS) -> str:
     if not rows:
         return "No finished runs yet."
     arms = [a for a in ARMS if any(r["arm"] == a for r in rows)]
@@ -287,7 +289,7 @@ def report(rows: list[dict[str, Any]]) -> str:
         low, high = interval(won, len(mine))
         out.append(f"| {arm} | {won}/{len(mine)} | {low:.0%} to {high:.0%} | {median(mine, 'cost_usd', '${:.3f}')} | {median(mine, 'tokens', '{:,.0f}')} | {median(mine, 'turns', '{:.0f}')} | {median(mine, 'seconds', '{:.0f} s')} |")
     out += ["", "| Task | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
-    for t in TASKS:
+    for t in tasks:
         cells = [[r["solved"] for r in rows if (r["arm"], r["task"]) == (a, t.name)] for a in arms]
         out.append(f"| {t.name} | " + " | ".join(f"{sum(c)}/{len(c)}" for c in cells) + " |")
     without = [r for r in rows if r["arm"] != "prism"]
@@ -296,7 +298,7 @@ def report(rows: list[dict[str, Any]]) -> str:
         "", f"Gate, run afterwards on work done without it: flagged {sum(r['gate_exit'] == 1 for r in wrong)} of {len(wrong)} wrong results "
         f"and {sum(r['gate_exit'] == 1 for r in right)} of {len(right)} correct ones (false alarms).",
     ]
-    if without and not wrong:
+    if len(without) >= len(tasks) and not wrong:
         out.append("Every run without PromptPrism succeeded: these tasks are too easy to show a benefit. Only the cost comparison means anything.")
     return "\n".join(out)
 
@@ -326,35 +328,42 @@ def main() -> int:
     ap.add_argument("--model", help=f"Default: {DEFAULT_MODEL}. For antigravity, `agy models` lists the names.")
     ap.add_argument("--limit", type=int, help="Do at most this many runs now.")
     ap.add_argument("--budget", type=float, default=1.0, help="Claude Code only: most a single run may cost, in dollars at list price.")
+    ap.add_argument("--tasks", choices=list(SETS), default="easy", help="Which set of tasks.")
+    ap.add_argument("--only", nargs="+", metavar="TASK", help="Use only these tasks of the set.")
+    ap.add_argument("--screen", action="store_true", help="Find out which tasks are hard enough: `plain` only, saved apart from the comparison.")
     args = ap.parse_args()
+    if unknown := set(args.only or ()) - {t.name for t in SETS[args.tasks]}:
+        ap.error(f"no such task: {', '.join(sorted(unknown))}")
+    tasks = tuple(t for t in SETS[args.tasks] if not args.only or t.name in args.only)
+    arms = ["plain"] if args.screen else args.arms
     model = args.model or DEFAULT_MODEL[args.agent]
     google = args.agent == "antigravity"
     if args.action == "check":
         with ThreadPoolExecutor(4) as pool:
-            checked = list(pool.map(check_task, TASKS))
+            checked = list(pool.map(check_task, tasks))
         problems = [p for ps, _ in checked for p in ps]
-        flagged = [t.name for t, (_, alarm) in zip(TASKS, checked, strict=True) if alarm]
-        caught = sum(t.gate_should_flag for t in TASKS)
-        print("\n".join(problems) or f"OK: {len(TASKS)} tasks. The gate catches {caught} of {len(TASKS)} planted shortcuts; false alarms on good solutions: {flagged or 'none'}")
+        flagged = [t.name for t, (_, alarm) in zip(tasks, checked, strict=True) if alarm]
+        caught = sum(t.gate_should_flag for t in tasks)
+        print("\n".join(problems) or f"OK: {len(tasks)} tasks. The gate catches {caught} of {len(tasks)} planted shortcuts; false alarms on good solutions: {flagged or 'none'}")
         return int(bool(problems))
-    path = RESULTS / f"{args.agent}-{model}.jsonl"
+    path = RESULTS / f"{'screen-' if args.screen else ''}{'' if args.tasks == 'easy' else args.tasks + '-'}{args.agent}-{model}.jsonl"
     rows = load(path)
     if args.action == "report":
-        print(report(rows))
+        print(report(rows, tasks))
         return 0
-    todo = pending(rows, args.arms, args.rounds)[:args.limit]
-    print(f"{len(todo)} runs to do ({len(TASKS)} tasks x {len(args.arms)} arms x {args.rounds} rounds, {len(rows)} already done), {args.agent}, model {model}")
-    print("\n".join(f"  {a}: {ARMS[a]}" for a in args.arms))
+    todo = pending(rows, arms, args.rounds, tasks)[:args.limit]
+    print(f"{len(todo)} runs to do ({len(tasks)} {args.tasks} tasks x {len(arms)} arms x {args.rounds} rounds, {len(rows)} already done), {args.agent}, model {model}")
+    print("\n".join(f"  {a}: {ARMS[a]}" for a in arms))
     if google:
         left = ", ".join(f"{k} {v}%" for k, v in agy_quota(model).items())
         print(f"Uses your Google AI plan's quota, never AI credits. Stops below {MIN_QUOTA}%. Now: {left or 'unknown, is `agy` signed in?'}")
     else:
         print(f"Cannot cost more than about ${len(todo) * args.budget:.0f} at list price (${args.budget:.2f} cap per run). On a subscription it uses your plan's quota.")
     if args.action == "plan" or not args.yes:
-        print(f"Nothing was run. To start with one: python experiments/ab/run.py go --yes --limit 1 --agent {args.agent}")
+        print(f"Nothing was run. To start with one: python experiments/ab/run.py go --yes --limit 1 --tasks {args.tasks} --agent {args.agent}{' --screen' if args.screen else ''}")
         return 0
     code = go(path, todo, model, args.budget, ask_antigravity if google else ask_claude, args.agent, agy_blocked if google else lambda model: "")
-    print("\n" + report(load(path)))
+    print("\n" + report(load(path), tasks))
     if google:
         print("\nQuota left: " + (", ".join(f"{k} {v}%" for k, v in agy_quota(model).items()) or "unknown"))
     return code
