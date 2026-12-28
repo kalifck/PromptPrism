@@ -607,8 +607,9 @@ def run_check(
         elif rule in diff.other and prism_diff.file_at(root, diff.base, rule) is not None:
             warnings.append(f"{rule}:0: [WARN:RULES_CHANGED] this diff edits the rules it is checked by")
     scoped = [_norm_scope(f, root) for f in (files or []) if f.strip()]
+    touched = diff.all_paths()
     if scoped:
-        skipped = diff.all_paths()
+        skipped = touched
         diff = diff.narrowed(scoped)
         skipped = {p for p in skipped - diff.all_paths() if not prism_diff.is_doc(p)}
         if skipped:
@@ -646,6 +647,8 @@ def run_check(
         warnings.append(f"tests:0: [WARN:TEST_WEAKEN] net assertions decreased ({head_asserts} -> {cur_asserts})")
 
     errors.extend(prism_diff.find_broken_callers(root, diff))
+    same = prism_diff.find_same_code(root, diff, touched)
+    warnings[:0] = same[:3] + ([f".:0: [WARN:SAME_CODE] and {len(same) - 3} more file(s)"] if len(same) > 3 else [])
     (warnings if allow_test_removal else errors).extend(prism_diff.find_removed_tests(root, diff))
 
     if (root / ".agents" / "couplings.json").is_file():

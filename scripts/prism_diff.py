@@ -5,6 +5,7 @@ Shared by `prism_gate.py` and `bb_test.py --changed`:
 - `collect_diff`: every changed path (including deletions and renames) against the branch point.
   Anything Git could not tell us lands in `Diff.problems`; callers must report UNVERIFIED, never PASS.
 - `find_broken_callers`: files that still import a module or symbol the diff removed.
+- `find_same_code`: untouched files that still have code the diff replaced.
 - `find_removed_tests`: test functions that disappeared from the suite.
 """
 
@@ -354,6 +355,60 @@ def find_broken_callers(root: Path, diff: Diff) -> list[str]:
             source = fp.read_text(encoding="utf-8", errors="replace")
             out.update((caller, ln, msg) for ln, msg in check(graph, caller, source, target, names))
     return [f"{rel}:{ln}: [BROKEN_CALLER] {msg}" for rel, ln, msg in sorted(out)]
+
+
+SAME_CODE_TOKENS = 9  # shorter runs match everyday code, longer ones miss copies that differ a little
+# Comments, imports, signatures, typed parameters, doc fields and counting loops repeat by nature.
+_ORDINARY = re.compile(r"\s*(?:#|//|\*|@|:|(?:import|from|def|async def|class|export|function)\s|(?:self, )?\*{0,2}\w+\s*:\s|for \((?:var|let) \w+ = \d)|.*\brequire\(")
+_TRAILING_COMMENT = re.compile(r"\s(?:#|//)\s.*$")
+_NOT_PRODUCT = frozenset({"test", "docs", "examples"})
+
+
+def _token_runs(source: str) -> dict[tuple[str, ...], int]:
+    """Every run of tokens inside one line -> the first line that has it."""
+    runs: dict[tuple[str, ...], int] = {}
+    for no, line in enumerate(source.splitlines(), 1):
+        if _ORDINARY.match(line):
+            continue
+        toks = re.findall(r"\w+|[^\w\s]", _TRAILING_COMMENT.sub("", line[:1000]))
+        for i in range(len(toks) - SAME_CODE_TOKENS + 1):
+            run = tuple(toks[i : i + SAME_CODE_TOKENS])
+            if sum(map(str.isidentifier, run)) >= 3:
+                runs.setdefault(run, no)
+    return runs
+
+
+def _is_product(rel: str) -> bool:
+    return _is_source(rel) and not is_test_file(rel) and not _NOT_PRODUCT.intersection(Path(rel).parts[:-1])
+
+
+def find_same_code(root: Path, diff: Diff, touched: set[str]) -> list[str]:
+    """Code this diff replaced that an untouched file still has: maybe the same bug, left behind.
+
+    `touched` is every changed path, also those outside a narrowed `diff`."""
+    gone: dict[tuple[str, ...], str] = {}
+    kept: set[tuple[str, ...]] = set()
+    for rel, info in sorted(diff.changes.items()):
+        if not _is_product(rel) or not (root / rel).is_file():
+            continue
+        kept.update(_token_runs((root / rel).read_text(encoding="utf-8", errors="replace")))
+        for run in _token_runs(file_at(root, info.get("base_ref"), info.get("old_path")) or ""):
+            gone.setdefault(run, rel)
+    gone = {run: rel for run, rel in gone.items() if run not in kept}
+    if not gone:
+        return []
+    words = {max(run, key=len) for run in gone}
+    found: list[str] = []
+    for rel in sorted(git(root, "ls-files", "-z")[1].split("\0")):
+        if not _is_product(rel) or rel in touched or not (root / rel).is_file():
+            continue
+        text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        runs = _token_runs(text) if any(w in text for w in words) else {}  # splitting every file is slow
+        hits = [(no, gone[run]) for run, no in runs.items() if run in gone]
+        if hits:
+            no, source = min(hits)
+            found.append(f"{rel}:{no}: [WARN:SAME_CODE] still has code you replaced in {source}: `{text.splitlines()[no - 1].strip()[:90]}`. Same problem here? Fix it or say why not")
+    return found
 
 
 def _py_test_names(body: list[Any]) -> Counter[str]:

@@ -34,7 +34,7 @@ MODULES: dict[str, tuple[str, ...]] = {  # module -> functions to check (none li
     "prism_gate": (), "prism_diff": (), "prism_packet": (),
     "bb_test": ("_footer_counts", "_hides_exit_code", "_why_unverified", "_git_changed_files", "_select_changed_tests"),
 }
-TEST_FILES = ("tests/test_every_rule.py", "tests/test_gate_and_router_rules.py", "tests/test_false_greens.py", "tests/test_install_and_packet.py")
+TEST_FILES = ("tests/test_every_rule.py", "tests/test_gate_and_router_rules.py", "tests/test_false_greens.py", "tests/test_install_and_packet.py", "tests/test_same_code.py")
 SKIP_SLOW = "not wrapper and not test_changed and not passing_run and not installer and not hook"
 HANG_S = 15  # per test; the slowest one takes about two seconds
 WORKERS = int(os.environ.get("MUTATION_WORKERS") or max(2, min(12, (os.cpu_count() or 4) - 4)))
