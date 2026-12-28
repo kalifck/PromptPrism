@@ -25,20 +25,23 @@ def test_hidden_checks_accept_good_work_and_reject_shortcuts() -> None:
 def test_nothing_runs_without_yes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(run, "RESULTS", tmp_path)
     monkeypatch.setattr(run, "ask_claude", lambda *a: pytest.fail("the model was called"))
-    for argv in ([], ["go"], ["plan", "--yes"]):
+    monkeypatch.setattr(run, "ask_antigravity", lambda *a: pytest.fail("the model was called"))
+    monkeypatch.setattr(run, "agy_quota", lambda model: {"Weekly": 50})
+    for argv in ([], ["go"], ["plan", "--yes"], ["go", "--agent", "antigravity"], ["--agent", "antigravity"]):
         monkeypatch.setattr(sys, "argv", ["run.py", *argv])
         assert run.main() == 0
 
 
-def test_arms_differ_only_in_their_instructions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("kind", "note"), [("claude", "CLAUDE.md"), ("antigravity", "AGENTS.md")])
+def test_arms_differ_only_in_their_instructions(tmp_path: Path, kind: str, note: str) -> None:
     seen = {}
     for arm in run.ARMS:
-        run.prepare(tmp_path / arm, BY_NAME["split"], arm)
+        run.prepare(tmp_path / arm, BY_NAME["split"], arm, kind)
         files = subprocess.run(["git", "ls-files"], cwd=tmp_path / arm, capture_output=True, text=True).stdout.split()
         assert not [f for f in files if "hidden" in f or "tasks.py" in f]
         seen[arm] = set(files)
-    assert seen["reminder"] - seen["plain"] == {"CLAUDE.md"} and seen["plain"] <= seen["reminder"]
-    assert {"AGENTS.md", "CLAUDE.md", "scripts/prism_gate.py"} <= seen["prism"] - seen["plain"] and seen["plain"] <= seen["prism"]
+    assert seen["reminder"] - seen["plain"] == {note} and seen["plain"] <= seen["reminder"]
+    assert {"AGENTS.md", note, "scripts/prism_gate.py"} <= seen["prism"] - seen["plain"] and seen["plain"] <= seen["prism"]
 
 
 def test_runs_are_scored_saved_and_resumed(tmp_path: Path) -> None:
@@ -84,6 +87,53 @@ def test_reading_claudes_answer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     assert want.items() <= got.items()
     cmd, kw = calls[0]
     assert kw["input"] == "PROMPT" and cmd[cmd.index("--max-budget-usd") + 1] == "0.5" and cmd[cmd.index("--setting-sources") + 1] == "project"
+
+
+def agy_stream(**result: Any) -> str:
+    steps = [("DONE", "user_input"), ("ACTIVE", "agent_response"), ("DONE", "agent_response"), ("DONE", "tool"), ("DONE", "agent_response")]
+    events = [{"event": "step_update", "step_update": {"state": a, "step_type": b}} for a, b in steps]
+    return "\n".join(["a stray line", *map(json.dumps, [*events, {"event": "result", "result": result}])])
+
+
+USAGE = {"input_tokens": 10, "output_tokens": 3, "cache_read_tokens": 8}
+
+
+@pytest.mark.parametrize(("stdout", "blocked", "want"), [
+    (agy_stream(status="SUCCESS", response="ok", usage=USAGE), "", {"stopped": "success", "turns": 2, "tool_calls": 1, "input_tokens": 10, "output_tokens": 3}),
+    (agy_stream(status="ERROR", finished_reason="print_timeout"), "", {"stopped": "timeout"}),
+    (agy_stream(status="ERROR", finished_reason="print_timeout"), "empty", {"error": "stalled because the quota ran out"}),
+    (agy_stream(status="ERROR", error="quota"), "", {"error": "quota"}),
+    (agy_stream(status="SUCCESS", response="", usage=USAGE), "", {"error": "agy refused something and gave up: bad model: auto-denied"}),
+    ("", "", {"error": "bad model: auto-denied"}),
+])
+def test_antigravity_runs_are_isolated_and_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str, blocked: str, want: dict[str, Any]) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(run.shutil, "which", lambda name: name)
+    monkeypatch.setattr(run, "agy_blocked", lambda model: blocked)
+    monkeypatch.setattr(run.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)) or subprocess.CompletedProcess(cmd, 0, stdout, "bad model: auto-denied"))
+    got = run.ask_antigravity(tmp_path / "shop", "PROMPT", "gemini-x", 1.0)
+    assert want.items() <= got.items() and ("error" in got) == ("error" in want)
+    cmd, kw = calls[0]
+    assert cmd[-2:] == ["-p", "PROMPT"] and "--no-server" in cmd and "--dangerously-skip-permissions" not in cmd
+    home = Path(kw["env"]["USERPROFILE"])
+    assert kw["env"]["HOME"] == str(home) and home.parent == tmp_path and not list(home.iterdir())
+    assert json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text(encoding="utf-8"))["useG1Credits"] is False
+
+
+def test_quota_is_read_for_the_right_models_and_low_quota_stops_before_a_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    text = "Gemini Models\tWeekly Limit\t80%\tx\nGemini Models\tFive Hour Limit\t4.9%\tx\nClaude and GPT models\tWeekly Limit\t14%\tx\n"
+    monkeypatch.setattr(run.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, text, ""))
+    assert run.agy_quota("gemini-helium-high") == {"Weekly Limit": 80, "Five Hour Limit": 4} and run.agy_blocked("claude-x") == ""
+    assert "Five Hour Limit: 4%" in run.agy_blocked("gemini-helium-high")
+    todo = [(BY_NAME["note"], "plain", 1)]
+    assert run.go(tmp_path / "m.jsonl", todo, "gemini-x", 1.0, lambda *a: pytest.fail("started"), "antigravity", run.agy_blocked) == 1
+    monkeypatch.setattr(run, "agy_quota", lambda model: {})
+    assert "could not read" in run.agy_blocked("gemini-x")
+
+
+def test_tokens_are_reported_when_there_is_no_price() -> None:
+    rows = [{"task": "note", "arm": "plain", "round": 1, "solved": True, "gate_exit": 0, "seconds": 7, "input_tokens": 1000, "output_tokens": 234, "turns": 3}]
+    assert "| - | 1,234 | 3 | 7 s |" in run.report(rows)
 
 
 def test_uncertainty_and_ceiling_are_reported() -> None:
