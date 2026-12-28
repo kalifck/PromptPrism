@@ -625,6 +625,17 @@ def test_strike2_excerpt_capped_prefers_assertions_and_logs_meta(tmp_path: Path)
     assert len(p3.stdout.strip().splitlines()) == 3
 
 
+def test_strike2_keeps_the_error_message_of_a_long_diff() -> None:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import bb_test  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+    out = bb_test._build_strike2_lines("\n".join(["E   AssertionError: the message", *(f"E     diff {i}" for i in range(40))]))
+    assert out[1] == "E   AssertionError: the message" and out[-1] == "E     diff 39"
+    assert len(out) == 1 + bb_test.STRIKE2_TAIL_LINES
+
+
 def test_strike2_generic_diagnostic_tail_is_capped(tmp_path: Path) -> None:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
     try:

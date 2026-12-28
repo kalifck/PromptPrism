@@ -977,7 +977,11 @@ def _build_strike2_lines(traceback_text: str) -> list[str]:
             if i + 1 < len(non_empty) and RE_FILE_LINE_PYTEST.match(non_empty[i + 1].strip()):
                 picked.add(i + 1)
     if picked:
-        body = [non_empty[i] for i in sorted(picked)][-STRIKE2_TAIL_LINES:]
+        body = [non_empty[i] for i in sorted(picked)]
+        if len(body) > STRIKE2_TAIL_LINES:  # a long diff must not push out the error message, its first `E` line
+            headline = next((ln for ln in body if ln.startswith("E ")), body[0])
+            tail = body[-(STRIKE2_TAIL_LINES - 1) :]
+            body = tail if headline in tail else [headline, *tail]
     else:
         body = non_empty[-STRIKE2_TAIL_LINES:]
     body = [_clean_single_line(ln, STRIKE2_LINE_CHARS) if len(ln) > STRIKE2_LINE_CHARS else ln for ln in body]

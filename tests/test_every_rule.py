@@ -809,7 +809,7 @@ def removed(root: Path, monkeypatch: pytest.MonkeyPatch, old: dict[str, str], ne
     return prism_diff.find_removed_tests(root, prism_diff.Diff(base="abc", changes=changes, removed=gone))
 
 
-def tests(*names: str) -> str:
+def make_tests(*names: str) -> str:
     return "".join(f"def test_{n}(): ...\n" for n in names)
 
 
@@ -818,20 +818,20 @@ def test_removed_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return removed(tmp_path, monkeypatch, old, new)
 
     tag = "test_a.py:0: [TEST_REMOVED] "
-    assert lost({"test_a.py": tests("a", "b")}, {"test_a.py": tests("a")}) == [f"{tag}test_b"]
-    assert lost({"test_a.py": tests(*"abcd")}, {}) == [f"{tag}test_a, test_b, test_c, test_d"]
-    assert lost({"test_a.py": tests(*"abcde")}, {}) == [f"{tag}test_a, test_b, test_c, test_d (+1 more)"]
-    assert lost({"test_a.py": tests("a")}, {"test_a.py": tests("b")}) == []
-    assert lost({"test_a.py": tests("a", "b"), "test_b.py": tests("c")}, {"test_b.py": tests("c", "a", "b")}) == []
-    assert lost({"test_a.py": tests("a", "b"), "test_b.py": tests("c")}, {"test_b.py": tests("c", "a")}) == [f"{tag}test_b"]
-    assert lost({"calc.py": tests("a")}, {}) == [] == lost({"tests/data.txt": tests("a")}, {})
-    assert lost({"test_a.py": tests("a")}, {"tests/checks.py": tests("a")}) == [f"{tag}test_a"] == lost({"test_a.py": tests("a")}, {"calc.py": tests("a")})
-    assert lost({"tests/x.py": tests("a")}, {"tests/y.py": tests("a")}) == [] == lost({"test_a.py": tests("a")}, {"a_test.py": tests("a")})
+    assert lost({"test_a.py": make_tests("a", "b")}, {"test_a.py": make_tests("a")}) == [f"{tag}test_b"]
+    assert lost({"test_a.py": make_tests(*"abcd")}, {}) == [f"{tag}test_a, test_b, test_c, test_d"]
+    assert lost({"test_a.py": make_tests(*"abcde")}, {}) == [f"{tag}test_a, test_b, test_c, test_d (+1 more)"]
+    assert lost({"test_a.py": make_tests("a")}, {"test_a.py": make_tests("b")}) == []
+    assert lost({"test_a.py": make_tests("a", "b"), "test_b.py": make_tests("c")}, {"test_b.py": make_tests("c", "a", "b")}) == []
+    assert lost({"test_a.py": make_tests("a", "b"), "test_b.py": make_tests("c")}, {"test_b.py": make_tests("c", "a")}) == [f"{tag}test_b"]
+    assert lost({"calc.py": make_tests("a")}, {}) == [] == lost({"tests/data.txt": make_tests("a")}, {})
+    assert lost({"test_a.py": make_tests("a")}, {"tests/checks.py": make_tests("a")}) == [f"{tag}test_a"] == lost({"test_a.py": make_tests("a")}, {"calc.py": make_tests("a")})
+    assert lost({"tests/x.py": make_tests("a")}, {"tests/y.py": make_tests("a")}) == [] == lost({"test_a.py": make_tests("a")}, {"a_test.py": make_tests("a")})
 
 
 def test_copied_test_files_are_not_counted_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    write(tmp_path, {"test_b.py": tests("a")})
-    monkeypatch.setattr(prism_diff, "file_at", lambda *a: tests("a", "b"))
+    write(tmp_path, {"test_b.py": make_tests("a")})
+    monkeypatch.setattr(prism_diff, "file_at", lambda *a: make_tests("a", "b"))
     diff = prism_diff.Diff(base="abc", changes={"test_b.py": info(set(), old_path="test_a.py", base_ref="abc")})
     assert prism_diff.find_removed_tests(tmp_path, diff) == []
 
