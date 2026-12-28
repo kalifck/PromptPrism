@@ -44,7 +44,7 @@ python experiments/ab/run.py report --agent antigravity
 
 With Claude Code, leave out `--agent antigravity`. `run.py check` tests the tasks and the scoring without any model.
 
-**Start with `--limit 1`.** It shows how much quota one run takes. Look at `notices` in the results file too: if `agy` refused commands the agent needed, fix that before going on.
+**Start with `--limit 1`.** It shows how much quota one run takes. If `agy` refuses a command it ends the run; that is reported as an ERROR and repeated, never scored.
 
 - You need the CLI, signed in, and `pytest`.
 - **Google:** uses plan quota and never AI credits. It checks your quota before every run and stops below 5%. Runs that stall on empty quota are repeated, not counted as failures. There is no price per run, so compare tokens.
@@ -52,7 +52,7 @@ With Claude Code, leave out `--agent antigravity`. `run.py check` tests the task
 - `--model` picks another model; the defaults are `gemini-helium-high` and `sonnet`. A weaker model probably makes more mistakes, which leaves more to measure. Each agent and model gets its own results file. Do not mix them.
 - Use `--rounds 3` to continue later. Finished runs are kept, and an interrupted round picks up where it stopped.
 - Your own settings, plugins and MCP servers are left out. For Antigravity each run gets an empty home folder. Otherwise a globally installed PromptPrism would reach all three setups.
-- Agents may edit files in a temp folder and run Python and Git there. **That is not a sandbox:** Python can reach the rest of your computer, as in any normal agent session.
+- Agents work in a temp folder. Claude Code may run Python, Git and a few read commands; Antigravity may run any command. **That is not a sandbox:** commands can reach the rest of your computer, as in any normal agent session.
 
 ## Decided before seeing results
 
@@ -69,4 +69,4 @@ The report also runs the gate on work done without it. That shows how many real 
 - We wrote the tasks and we wrote PromptPrism. The tasks may suit it without our noticing. Two of them are chosen so the gate cannot help.
 - Six small tasks in one small Python project say little about large projects.
 - The installer leaves placeholders in `AGENTS.md`. This tests a fresh install, not a well-kept one.
-- The Antigravity runner is tested against its documentation and with a fake agent. No real model run has gone through it yet. The empty home folder was tried on Windows only.
+- The Antigravity runner has had one real run, a rehearsal that `agy` ended early over a refused command. It is not counted. The empty home folder was tried on Windows only.

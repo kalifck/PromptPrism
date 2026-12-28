@@ -103,13 +103,14 @@ USAGE = {"input_tokens": 10, "output_tokens": 3, "cache_read_tokens": 8}
     (agy_stream(status="ERROR", finished_reason="print_timeout"), "", {"stopped": "timeout"}),
     (agy_stream(status="ERROR", finished_reason="print_timeout"), "empty", {"error": "stalled because the quota ran out"}),
     (agy_stream(status="ERROR", error="quota"), "", {"error": "quota"}),
-    ("", "", {"error": "bad model"}),
+    (agy_stream(status="SUCCESS", response="", usage=USAGE), "", {"error": "agy refused something and gave up: bad model: auto-denied"}),
+    ("", "", {"error": "bad model: auto-denied"}),
 ])
 def test_antigravity_runs_are_isolated_and_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str, blocked: str, want: dict[str, Any]) -> None:
     calls: list[tuple[list[str], dict[str, Any]]] = []
     monkeypatch.setattr(run.shutil, "which", lambda name: name)
     monkeypatch.setattr(run, "agy_blocked", lambda model: blocked)
-    monkeypatch.setattr(run.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)) or subprocess.CompletedProcess(cmd, 0, stdout, "bad model"))
+    monkeypatch.setattr(run.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)) or subprocess.CompletedProcess(cmd, 0, stdout, "bad model: auto-denied"))
     got = run.ask_antigravity(tmp_path / "shop", "PROMPT", "gemini-x", 1.0)
     assert want.items() <= got.items() and ("error" in got) == ("error" in want)
     cmd, kw = calls[0]

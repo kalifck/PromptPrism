@@ -51,7 +51,6 @@ TIMEOUT_S = 900
 MIN_QUOTA = 5  # percent; below this a run could stall halfway and look like a failure
 INSTRUCTIONS = {"claude": "CLAUDE.md", "antigravity": "AGENTS.md"}
 DEFAULT_MODEL = {"claude": "sonnet", "antigravity": "gemini-helium-high"}
-AGY_COMMANDS = ("python", "git", "ls", "cat", "grep", "cd", "Get-ChildItem", "Get-Content", "Select-String")
 
 
 def sh(cmd: list[str], cwd: Path, **env: str) -> subprocess.CompletedProcess[str]:
@@ -170,7 +169,8 @@ def ask_antigravity(ws: Path, prompt: str, model: str, budget: float) -> dict[st
     settings = ws.parent / "agy-settings.json"
     settings.write_text(json.dumps({
         "useG1Credits": False, "trustedWorkspaces": [str(ws)],
-        "permissions": {"allow": [f"command(regex:{c}( .*)?)" for c in AGY_COMMANDS], "deny": ["read_url(*)", "execute_url(*)"]},
+        # Every command: agy ends the whole run at the first refused one, and Python could do anything anyway.
+        "permissions": {"allow": ["command(*)"], "deny": ["read_url(*)", "execute_url(*)"]},
     }), encoding="utf-8")
     cmd = [
         exe, "--no-server", "--settings", str(settings), "--model", model, "--mode", "accept-edits", "--disable-slash-commands",
@@ -194,11 +194,14 @@ def ask_antigravity(ws: Path, prompt: str, model: str, budget: float) -> dict[st
         return {"error": "stalled because the quota ran out"}
     if result.get("status") != "SUCCESS" and not timed_out:
         return {"error": str(result.get("error") or result.get("status"))[:500]}
+    if not timed_out and "auto-denied" in proc.stderr and not str(result.get("response") or "").strip():
+        return {"error": "agy refused something and gave up: " + proc.stderr.strip()[:400]}
     done = [e["step_update"] for e in events if e.get("event") == "step_update" and e["step_update"].get("state") == "DONE"]
     usage = result.get("usage") or {}
     return {
         "stopped": "timeout" if timed_out else "success", "turns": sum(d.get("step_type") == "agent_response" for d in done),
         "tool_calls": sum(d.get("step_type") == "tool" for d in done), "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+        "commands": [str(((d.get("tool_info") or {}).get("parameters") or {}).get("CommandLine"))[:300] for d in done if d.get("tool_name") == "run_command"],
         "notices": proc.stderr[-1500:], "answer": str(result.get("response", ""))[-1500:],
     }
 
