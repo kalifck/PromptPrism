@@ -84,7 +84,14 @@ install_file() {
 
 if [[ "$DO_AGY" -eq 1 ]]; then
   install_file "agents/antigravity/plugin.json" "${DEST_ROOT}/.agents/plugins/prompt-prism/plugin.json"
-  install_file "agents/antigravity/agents/prompt-prism.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/agents/prompt-prism.md"
+  install_file "agents/antigravity/hooks.json" "${DEST_ROOT}/.agents/plugins/prompt-prism/hooks.json"
+  install_file "templates/hooks/prism_guard.py" "${DEST_ROOT}/.agents/plugins/prompt-prism/hooks/prism_guard.py"
+  install_file "agents/antigravity/rules/context-hygiene.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/rules/context-hygiene.md"
+  install_file "agents/antigravity/agents/arch-watchdog.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/agents/arch-watchdog.md"
+  install_file "agents/antigravity/agents/diff-falsifier.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/agents/diff-falsifier.md"
+  install_file "agents/antigravity/skills/baton/SKILL.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/skills/baton/SKILL.md"
+  install_file "agents/antigravity/skills/baton/resources/BATON.template.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/skills/baton/resources/BATON.template.md"
+  install_file "agents/antigravity/skills/prism-loop/SKILL.md" "${DEST_ROOT}/.agents/plugins/prompt-prism/skills/prism-loop/SKILL.md"
 fi
 
 if [[ "$DO_CLAUDE" -eq 1 ]]; then
@@ -100,7 +107,6 @@ if [[ "$DO_OPENCODE_GLOBAL" -eq 1 ]]; then
   install_file "agents/opencode/prism.md" "${HOME}/.config/opencode/agents/prism.md"
   install_file "agents/opencode/scout-medic.md" "${HOME}/.config/opencode/agents/scout-medic.md"
   install_file "agents/antigravity/skills/baton/SKILL.md" "${HOME}/.config/opencode/skills/baton/SKILL.md"
-  install_file "plugins/prism-telemetry-ui/ui/dashboard.html" "${HOME}/.config/opencode/plugins/prism-dashboard.html"
 fi
 
 if [[ "$DO_CURSOR" -eq 1 ]]; then

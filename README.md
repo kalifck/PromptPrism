@@ -34,14 +34,15 @@ A no-helper instruction always wins. These are instructions for the host assista
 
 | Component | Path | Purpose |
 |---|---|---|
-| **AST Blast-Radius, Contracts & ADRs** | `scripts/repo_graph.py` | Pure stdlib Python `ast` + zero-dep JS/TS, C/C++ & Rust edge scanner with `mtime` cache (`.blackbox/graph_cache.json`), regex fallback on `SyntaxError`, `> 8` leaf fan-out collapse, executable `.agents/couplings.json` (`--verify-couplings`), gated `docs/adr/` + 1-command `--graduate-adr`, read-only `--outline`, `--lock-check`, `--write-map` (`< 12 KB`) |
-| **Silent-Pass Multi-Kind Runner** | `scripts/bb_test.py` | Multi-kind blackbox wrapper (`--kind test\|typecheck\|lint\|build\|diff\|3d\|cmd` + `.agents/bb_test.json` profiles + `--changed` blast-radius test selection); archives full logs in `.blackbox/latest_raw.log` + indexed `.blackbox/latest_fail.json`; 1-line `PASS [...]` / `<= 3`-line `NO PASS`, shell-safe `--show 1`, adaptive `--max-lines` hints, Strike-2 auto-slice, smart diff collapse |
+| **AST Blast-Radius, Shapes & Contracts** | `scripts/repo_graph.py` | Pure stdlib Python `ast` + zero-dep JS/TS (incl. unique-global & `Object.assign(globalThis)` bridges), C/C++ & Rust edge scanner with `mtime` cache, untracked discovery, `--impact --json`, executable `.agents/couplings.json` (`--verify-couplings --check-refs`), gated `docs/adr/` + `--graduate-adr`, `--outline`, data-shape `--skeleton`, `--lock-check`, `--write-map` (`< 12 KB`) |
+| **Diff-Scoped Deterministic Gate** | `scripts/prism_gate.py` | Pure stdlib 0-token gate (`--check --analyzers`): `[SCOPE]`, `[LOCAL_IMPORT]`, diff-scoped `[LAZY_FALLBACK]`, `[GRAVITY]`, `[ANTI_GOLF]`, `[TEST_WEAKEN]` (`pytest` + `unittest`), config-driven `[HOT_PATH]`, plus HEAD-delta-filtered `ruff`, `ty`, opt-in `pyrefly` (`--output-format json`), `biome lint`, opt-in `tsconfig`-gated TS 7 (`tsgo`/`tsc`), and `node --check` |
+| **Router, Stage-0 Packet & Callsites** | `scripts/prism_packet.py` | Pure stdlib deterministic Trigger Matrix (`--route --phase pre|post`), body-blind data-shape Stage-0 Watchdog packet (`--packet`, `<= 3k` tok + `[STALE_REF]` detector), and grounded caller lines (`--callsites`) for Tier-2 falsification |
+| **Silent-Pass Multi-Kind Runner** | `scripts/bb_test.py` | Multi-kind blackbox wrapper (`--kind test\|typecheck\|lint\|build\|diff\|3d\|gate\|cmd` + `.agents/bb_test.json` profiles + `--changed` blast-radius test selection with code-edit warning); archives full logs in `.blackbox/latest_raw.log` + indexed `.blackbox/latest_fail.json`; 1-line `PASS [...]` / `<= 3`-line `NO PASS`, `--show 1`, Strike-2 auto-slice, smart diff collapse |
 | **3D / G-Code Oracle *(opt-in)*** | `scripts/bb_3d.py` | Pure-stdlib pre-digester & physics oracle (`--with-3d`) for `.gcode` (incl. `G2/G3` arcs, pre-layer-0 primes, comment-free FullControl Z-bands & `dE/dL` percentiles), binary/ASCII `.stl`, and ISO-10303-21 `.step`: `<= 250`-tok `--summary`, stateful `--slice` (`STATE_IN`/`STATE_OUT`), `--check` (`BLOB`/`PLUNGE`/`CONE`/`OPEN_MESH`/`NAN`) |
-| **Context ROI & Recall Telemetry** | `scripts/prism_gain.py` | Silent SQLite WAL ledger (`.blackbox/prism_metrics.db`, `PRISM_METRICS=0` opt-out) tracking per-kind net stdout compression, slice-capped 1-hop AST offload, `deep_recall` health, episode 1-shot recovery, and dual 500k window runway (`--markdown` / `--json` / `--roots`) |
-| **Telemetry UI MCP App *(opt-in)*** | `plugins/prism-telemetry-ui/` | Optional local Antigravity MCP App (`--with-ui`) providing an `aux_pane` side-panel and `global` full-page dark/light dashboard over `prism_gain.py --json`; UI helpers use `_meta.ui.visibility: ["app"]` (0 schema bloat by default) |
-| **Adversarial Bench & Grade Gate** | `scripts/prism_bench.py` | Red-team benchmark & A–F grading gate (`tests/test_adversarial_bench.py`) scoring every v2.1 module on token delta (with double-read penalty), CPU latency, KV prefix stability, silent-bug catch rate, and code weight |
-| **`/baton` HITL Skill** | `agents/antigravity/skills/baton/SKILL.md` | Refreshes machine state in `.blackbox/BATON.md` (`UPDATED_AT`, `GIT_HEAD_SHA`, `ACTIVE_OBJECTIVE`, `LOCKED_DECISIONS`, `GRAVEYARD`, `NEXT_VERIFY`) without overwriting human `@HITL_OVERRIDE`, and prints the exact `/compact` re-hydration command |
-| **Workspace Installer & Hooks** | `prism_init.py` | Cross-platform Python stdlib installer (`--target`, `--dry-run`, `--force-scripts`, `--install-global-rule`, `--with-ui`, `--with-hooks`, `--with-3d`); non-destructively preserves existing `AGENTS.md` and `.agents/founder_dna.md` |
+| **CLI Context ROI Telemetry** | `scripts/prism_gain.py` | Silent CLI-only SQLite WAL ledger (`.blackbox/prism_metrics.db`, `PRISM_METRICS=0` opt-out; zero MCP/HTML UI overhead) tracking per-kind net stdout compression, AST offload, `deep_recall`, 1-shot recovery, dual 500k runway, and `loop_guardrail` catches (`--markdown` / `--json` / `--roots`) |
+| **Adversarial Bench & Grade Gate** | `scripts/prism_bench.py` | Offline red-team benchmark & A–F grading gate (`tests/test_adversarial_bench.py`) scoring every module on token delta, CPU latency, KV prefix stability, hallucination/trap catch rate (`FP == 0`), and code weight |
+| **`/baton` & `prism-loop` Skills** | `agents/antigravity/skills/` | `/baton` refreshes `.blackbox/BATON.md` preserving `@HITL_OVERRIDE`; `prism-loop` provides progressive-disclosure Tier 0/1/2 asymmetric review runbook |
+| **Unified Installer & Global Plugin** | `prism_init.py` | Cross-platform Python stdlib installer (`--install-global-plugin`, `--uninstall-global`, `--clean-workspace-duplicates`, `--target`, `--dry-run`, `--force-scripts`, `--with-hooks`, `--with-3d`); non-destructively preserves `AGENTS.md`, `.agents/founder_dna.md`, and custom workspace plugins |
 
 ## Orthogonal 3-Tier Memory Architecture
 
@@ -76,33 +77,33 @@ python prism_init.py --target /path/to/project --migrate-solo --force-scripts --
 Pure Python 3.10+ standard library — works identically on Windows, macOS, and Linux:
 
 ```bash
-# Preview every action with zero filesystem writes
-python prism_init.py --target /path/to/your-workspace --dry-run
+# Install the unified global Antigravity v3 plugin (~/.gemini/config/plugins/prompt-prism/)
+# Automatically removes legacy loose global rules/skills and any retired telemetry UI plugin
+python prism_init.py --install-global-plugin
 
-# Install agents, /baton skill, repo_graph.py, bb_test.py, and missing scaffolds
+# Preview or cleanly uninstall all global PromptPrism files
+python prism_init.py --uninstall-global --dry-run
+
+# Install workspace tools (repo_graph, bb_test, prism_gate, prism_packet, prism_gain) + missing scaffolds
 python prism_init.py --target /path/to/your-workspace --init-agents
 
-# Optional: also install the < 180-token global micro-rule to ~/.gemini/config/rules/context-hygiene.md
-python prism_init.py --target /path/to/your-workspace --install-global-rule
-
-# Optional: opt-in to the local Antigravity MCP App Telemetry Dashboard (aux_pane + global views)
-python prism_init.py --target /path/to/your-workspace --with-ui
+# Clean shadowed v2.4 workspace agents/skills/telemetry-UI after installing the global plugin
+python prism_init.py --target /path/to/your-workspace --clean-workspace-duplicates
 
 # Optional: opt-in PreToolUse guards for Claude Code, Cursor & OpenCode
-# (Note: Google Antigravity and Codex CLI do not execute Claude/OpenCode hooks; they rely on context-hygiene.md)
 python prism_init.py --target /path/to/your-workspace --with-hooks
 
 # Optional: opt-in 3D / G-Code / STL / STEP pre-digester + physics oracle (scripts/bb_3d.py)
 python prism_init.py --target /path/to/your-workspace --with-3d
 
-# Optional: overwrite customized scripts/repo_graph.py, scripts/bb_test.py & scripts/prism_gain.py with latest kit versions
+# Optional: overwrite customized scripts with latest kit versions
 python prism_init.py --target /path/to/your-workspace --force-scripts
 ```
 
 **Non-destructive & zero-bloat guarantees:**
 - Creates `.agents/founder_dna.md`, `.agents/couplings.json`, `.blackbox/BATON.md`, and appends `.blackbox/` to `.gitignore` **only if missing**.
-- Existing `AGENTS.md` stays intact unless you pass `--migrate-solo`. Use `--init-agents` for a new project. Existing founder preferences and `~/.gemini/AGENTS.md` stay intact.
-- **Opt-in MCP UI:** Without `--with-ui`, no `mcp_config.json` or UI plugin is installed — CLI-only workspaces pay **0** MCP schema tokens. When `--with-ui` is enabled, `.agents/plugins/prism-telemetry-ui/` exposes `aux_pane` and `global` entrypoints ("Prism Telemetry"), keeps data-fetch/export helpers hidden from the model via `_meta.ui.visibility: ["app"]`, and returns compact plain-text fallback summaries if invoked from Antigravity CLI.
+- Existing `AGENTS.md` stays intact unless you pass `--migrate-solo`. Use `--init-agents` for a new project. Existing founder preferences, custom workspace plugins (e.g. `slicercraft-team`), and `~/.gemini/AGENTS.md` stay intact.
+- **Zero MCP overhead:** Telemetry is pure CLI SQLite (`prism_gain.py`), adding **0** MCP tool-schema tokens.
 
 ### Everyday Kit Commands (Inside Any Installed Workspace)
 
@@ -124,11 +125,8 @@ python scripts/bb_test.py --show 1 --max-lines 40
 # 4b. Graduate a repeated BATON GRAVEYARD scar into a gated <= 15-line ADR (auto-fills touches:)
 python scripts/repo_graph.py --graduate-adr "Float32 stride is 8" --why "..." --rule "..."
 
-# 5. Inspect Context ROI & Recall Telemetry (human/README analytics; silent WAL ledger)
+# 5. Inspect Context ROI & Loop Telemetry (pure CLI SQLite WAL ledger; zero UI/MCP)
 python scripts/prism_gain.py --days 7 --window 500000
-python scripts/prism_gain.py --serve                # Live interactive browser panel (OpenCode/T3/Claude/Codex/any harness!)
-python scripts/prism_gain.py --open                 # One-shot self-contained HTML snapshot in browser
-python scripts/prism_gain.py --html                 # Write .blackbox/telemetry_dashboard.html (offline / CI artifact)
 python scripts/prism_gain.py --markdown             # Aggregate-only README table + Shields.io badges
 python scripts/prism_gain.py --roots repoA repoB    # Multi-workspace rollup scorecard
 python scripts/prism_gain.py --json                 # Machine-readable JSON export
@@ -179,31 +177,29 @@ python scripts/prism_gain.py --json
 
 ```text
 PromptPrism/
-├── prism_init.py                           # Zero-dependency cross-platform workspace installer
+├── prism_init.py                           # Zero-dependency cross-platform workspace + global plugin installer
 ├── agents/
 │   ├── antigravity/
-│   │   ├── plugin.json                     # Antigravity plugin manifest (v2.0.0)
+│   │   ├── plugin.json                     # Antigravity plugin manifest (v3.0.0)
+│   │   ├── hooks.json                      # Native Antigravity PreToolUse bare-runner guard
+│   │   ├── rules/context-hygiene.md        # < 180-token always_on context hygiene rule
 │   │   ├── agents/
-│   │   │   ├── prompt-prism.md             # PromptPrism v2 Reality Compiler & Falsification Ratchet
-│   │   │   └── scout-medic.md              # Optional isolated read-only scout
+│   │   │   ├── arch-watchdog.md            # Read-only body-blind architectural guardian
+│   │   │   └── diff-falsifier.md           # Single-pass proof-gated Tier-2 falsifier
 │   │   └── skills/
-│   │       └── baton/SKILL.md              # /baton HITL post-compaction handoff skill
+│   │       ├── baton/SKILL.md              # /baton HITL post-compaction handoff skill
+│   │       └── prism-loop/SKILL.md         # Progressive-disclosure prism-loop runbook
 │   ├── claude-code/                        # Claude Code subagent
 │   ├── opencode/                           # OpenCode @prism subagent
 │   └── cursor-codex/                       # Cursor / Codex portable rule
-├── plugins/
-│   └── prism-telemetry-ui/                 # Optional MCP App plugin (opt-in via `prism_init.py --with-ui`)
-│       ├── plugin.json                     # Antigravity plugin manifest
-│       ├── mcp_config.json                 # Stdio MCP config using ${PLUGIN_ROOT}
-│       ├── server.py                       # Zero-dep Python stdlib MCP stdio server
-│       ├── ui/dashboard.html               # Bundled single-file dark/light MCP App HTML
-│       └── ui_src/                         # Auditable JS/HTML source + esbuild bundler
 ├── scripts/
-│   ├── repo_graph.py                       # Active AST blast-radius, lock-check, couplings, ADRs & --outline
+│   ├── repo_graph.py                       # Active AST blast-radius, shapes (--skeleton), couplings & ADRs
+│   ├── prism_gate.py                       # Diff-scoped 0-token hallucination gate + analyzer delta runner
+│   ├── prism_packet.py                     # Deterministic router (--route), Stage-0 --packet & --callsites
 │   ├── bb_test.py                          # Silent-pass multi-kind blackbox wrapper + numeric --show + strike-2
 │   ├── bb_3d.py                            # Opt-in (--with-3d) G-code / STL / STEP pre-digester + physics oracle
-│   ├── prism_gain.py                       # SQLite WAL Context ROI & recall telemetry scorecard
-│   ├── prism_bench.py                      # Skeptical red-team benchmark & A–F grading gate
+│   ├── prism_gain.py                       # Pure CLI SQLite WAL Context ROI & loop telemetry scorecard
+│   ├── prism_bench.py                      # Offline red-team benchmark & A–F grading gate
 │   ├── install.ps1                         # Windows PowerShell remote/local installer
 │   └── install.sh                          # macOS / Linux / WSL remote/local installer
 ├── templates/

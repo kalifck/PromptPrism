@@ -47,8 +47,10 @@ SHELL_TOOL_NAMES = frozenset(
     }
 )
 
-BLOCKED_DIRECT_RUNNERS = frozenset({"pytest", "ruff", "mypy", "pyright", "tsc"})
-READ_TOOL_NAMES = frozenset({"read"})
+BLOCKED_DIRECT_RUNNERS = frozenset(
+    {"pytest", "ruff", "mypy", "pyright", "ty", "pyrefly", "tsc", "tsgo", "biome", "native-preview"}
+)
+READ_TOOL_NAMES = frozenset({"read", "read_file", "view_file"})
 LARGE_3D_SUFFIXES = frozenset({".gcode", ".gco", ".stl", ".step", ".stp"})
 LARGE_3D_MIN_BYTES = 32_768
 READ_BLOCK_PREFIX = "Blocked full read of "
@@ -101,6 +103,26 @@ REDIRECT_HINTS: dict[str, str] = {
         'Blocked bare tsc: use python scripts/bb_test.py --kind typecheck --cmd "tsc ..." '
         "(recall failures via --show 1)."
     ),
+    "tsgo": (
+        'Blocked bare tsgo: use python scripts/bb_test.py --kind typecheck --cmd "tsgo ..." '
+        "(recall failures via --show 1)."
+    ),
+    "native-preview": (
+        'Blocked bare tsgo/native-preview: use python scripts/bb_test.py --kind typecheck --cmd "tsgo ..." '
+        "(recall failures via --show 1)."
+    ),
+    "ty": (
+        'Blocked bare ty: use python scripts/bb_test.py --kind typecheck --cmd "ty check --output-format concise ..." '
+        "(recall failures via --show 1)."
+    ),
+    "pyrefly": (
+        'Blocked bare pyrefly: use python scripts/bb_test.py --kind typecheck --cmd "pyrefly check --output-format min-text ..." '
+        "(recall failures via --show 1)."
+    ),
+    "biome": (
+        'Blocked bare biome: use python scripts/bb_test.py --kind lint --cmd "biome lint ..." '
+        "(recall failures via --show 1)."
+    ),
     "npm test": (
         'Blocked bare npm test: use python scripts/bb_test.py --kind test --cmd "npm test" '
         "(recall failures via --show 1)."
@@ -127,7 +149,7 @@ def split_shell_segments(command: str) -> list[str]:
             continue
 
         if in_double:
-            if ch == "\\" and i + 1 < n and command[i + 1] in ('"', "\\"):
+            if ch in ("\\", "`") and i + 1 < n and command[i + 1] in ('"', "\\", "`"):
                 buf.append(ch)
                 buf.append(command[i + 1])
                 i += 2
@@ -196,7 +218,7 @@ def tokenize_segment(segment: str) -> list[str]:
             continue
 
         if in_double:
-            if ch == "\\" and i + 1 < n and segment[i + 1] in ('"', "\\"):
+            if ch in ("\\", "`") and i + 1 < n and segment[i + 1] in ('"', "\\", "`"):
                 buf.append(segment[i + 1])
                 i += 2
                 continue
@@ -293,10 +315,19 @@ def _detect_segment_bare_runner(segment: str) -> str | None:
             tokens = tokens[idx:]
             continue
 
+        if name == "uvx":
+            idx = _skip_flags(tokens, 1, UV_RUN_VALUE_FLAGS)
+            tokens = tokens[idx:]
+            continue
+
         if name == "uv":
             idx = _skip_flags(tokens, 1, UV_GLOBAL_VALUE_FLAGS)
             if idx < len(tokens) and tokens[idx] == "run":
                 idx = _skip_flags(tokens, idx + 1, UV_RUN_VALUE_FLAGS)
+                tokens = tokens[idx:]
+                continue
+            if idx + 1 < len(tokens) and tokens[idx] == "tool" and tokens[idx + 1] == "run":
+                idx = _skip_flags(tokens, idx + 2, UV_RUN_VALUE_FLAGS)
                 tokens = tokens[idx:]
                 continue
             return None
@@ -388,43 +419,105 @@ def format_redirect_message(tool: str) -> str:
     )
 
 
-def extract_command_and_roots(payload: Any) -> tuple[str | None, list[Path]]:
-    """Extract shell command and explicit workspace roots from Claude/Cursor hook JSON."""
+def _extract_tool_and_input(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Support Claude/Cursor snake_case and Antigravity camelCase `toolCall` payloads."""
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict):
+        name = str(tc.get("name") or "").strip().lower()
+        args = tc.get("args")
+        return (name, args if isinstance(args, dict) else {})
+    name = str(payload.get("tool_name") or "").strip().lower()
+    ti = payload.get("tool_input")
+    return (name, ti if isinstance(ti, dict) else {})
+
+
+def _payload_cwd_and_workspaces(payload: dict[str, Any]) -> tuple[Path | None, list[Path]]:
+    cwd_val = payload.get("cwd")
+    cwd_path = Path(cwd_val) if isinstance(cwd_val, str) and cwd_val.strip() else None
+    ws: list[Path] = []
+    for key in ("workspacePaths", "workspace_roots"):
+        raw = payload.get(key)
+        if isinstance(raw, list):
+            ws.extend(Path(e) for e in raw if isinstance(e, str) and e.strip())
+    return cwd_path, ws
+
+
+def _candidate_roots(
+    cwd_path: Path | None,
+    workspaces: list[Path],
+    *,
+    default_cwd: Path | None = None,
+    allow_process_cwd: bool = True,
+) -> list[Path]:
+    """Resolve ONLY the active cwd (walking up to its containing workspace root); never sibling workspaces."""
+    anchor = cwd_path or (workspaces[0] if len(workspaces) == 1 else None)
+    if anchor is None:
+        if not allow_process_cwd:
+            return []
+        anchor = default_cwd or Path.cwd()
+    try:
+        anchor_res = anchor.resolve()
+    except OSError:
+        anchor_res = anchor
+    stop: Path | None = None
+    for ws in workspaces:
+        try:
+            ws_res = ws.resolve()
+            anchor_res.relative_to(ws_res)
+            if stop is None or len(ws_res.parts) > len(stop.parts):
+                stop = ws_res
+        except (ValueError, OSError):
+            continue
+    out: list[Path] = []
+    cur = anchor_res
+    for _ in range(12):
+        out.append(cur)
+        if stop is not None and cur == stop:
+            break
+        if cur == cur.parent:
+            break
+        if stop is None:
+            break
+        cur = cur.parent
+    return out
+
+
+def extract_command_and_roots(
+    payload: Any,
+    *,
+    allow_process_cwd: bool = True,
+    default_cwd: Path | None = None,
+) -> tuple[str | None, list[Path]]:
+    """Extract shell command and active workspace roots from Claude/Cursor/Antigravity hook JSON."""
     if not isinstance(payload, dict):
         return (None, [])
 
-    tool_name = payload.get("tool_name")
-    if isinstance(tool_name, str) and tool_name.strip():
-        if tool_name.strip().lower() not in SHELL_TOOL_NAMES:
-            return (None, [])
+    tool_name, tool_input = _extract_tool_and_input(payload)
+    if tool_name and tool_name not in SHELL_TOOL_NAMES:
+        return (None, [])
 
     command: str | None = None
-    tool_input = payload.get("tool_input")
-    if isinstance(tool_input, dict):
-        raw_cmd = tool_input.get("command") or tool_input.get("cmd")
+    for key in ("CommandLine", "command", "cmd"):
+        raw_cmd = tool_input.get(key)
         if isinstance(raw_cmd, str) and raw_cmd.strip():
             command = raw_cmd
+            break
     if command is None:
-        raw_cmd = payload.get("command") or payload.get("cmd")
-        if isinstance(raw_cmd, str) and raw_cmd.strip():
-            command = raw_cmd
+        for key in ("CommandLine", "command", "cmd"):
+            raw_cmd = payload.get(key)
+            if isinstance(raw_cmd, str) and raw_cmd.strip():
+                command = raw_cmd
+                break
 
-    roots: list[Path] = []
-    cwd_val = payload.get("cwd")
-    if isinstance(cwd_val, str) and cwd_val.strip():
-        roots.append(Path(cwd_val))
-
-    ws_roots = payload.get("workspace_roots")
-    if isinstance(ws_roots, list):
-        for entry in ws_roots:
-            if isinstance(entry, str) and entry.strip():
-                roots.append(Path(entry))
-
+    cwd_path, ws = _payload_cwd_and_workspaces(payload)
+    roots = _candidate_roots(
+        cwd_path, ws, default_cwd=default_cwd, allow_process_cwd=allow_process_cwd
+    )
     return (command, roots)
 
 
 def _has_bb_test(roots: list[Path], default_cwd: Path | None = None) -> bool:
-    candidates = roots if roots else [default_cwd or Path.cwd()]
+    candidates = roots if roots else ([default_cwd] if default_cwd is not None else [])
     for root in candidates:
         try:
             if (root / "scripts" / "bb_test.py").is_file():
@@ -434,37 +527,39 @@ def _has_bb_test(roots: list[Path], default_cwd: Path | None = None) -> bool:
     return False
 
 
-def _payload_roots(payload: dict[str, Any]) -> list[Path]:
-    roots: list[Path] = []
-    cwd_val = payload.get("cwd")
-    if isinstance(cwd_val, str) and cwd_val.strip():
-        roots.append(Path(cwd_val))
-    ws_roots = payload.get("workspace_roots")
-    if isinstance(ws_roots, list):
-        roots.extend(Path(e) for e in ws_roots if isinstance(e, str) and e.strip())
-    return roots
-
-
-def evaluate_read_payload(payload: Any, *, default_cwd: Path | None = None) -> str | None:
+def evaluate_read_payload(
+    payload: Any,
+    *,
+    default_cwd: Path | None = None,
+    allow_process_cwd: bool = True,
+) -> str | None:
     """Return a 1-line block message for an un-ranged read of a large 3D artifact, else None."""
     if not isinstance(payload, dict):
         return None
-    tool_name = payload.get("tool_name")
-    if not isinstance(tool_name, str) or tool_name.strip().lower() not in READ_TOOL_NAMES:
+    tool_name, tool_input = _extract_tool_and_input(payload)
+    if not tool_name or tool_name not in READ_TOOL_NAMES:
         return None
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
-        return None
-    if tool_input.get("offset") is not None or tool_input.get("limit") is not None:
+    if any(
+        tool_input.get(k) is not None
+        for k in ("offset", "limit", "StartLine", "EndLine", "ByteOffset")
+    ):
         return None  # Ranged reads are already bounded.
-    raw_path = tool_input.get("file_path") or tool_input.get("path")
+    raw_path = (
+        tool_input.get("file_path")
+        or tool_input.get("path")
+        or tool_input.get("Path")
+        or tool_input.get("AbsolutePath")
+    )
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     file_path = Path(raw_path.strip())
     if file_path.suffix.lower() not in LARGE_3D_SUFFIXES:
         return None
 
-    roots = _payload_roots(payload) or [default_cwd or Path.cwd()]
+    cwd_path, ws = _payload_cwd_and_workspaces(payload)
+    roots = _candidate_roots(
+        cwd_path, ws, default_cwd=default_cwd, allow_process_cwd=allow_process_cwd
+    )
     if not any(_is_file(root / "scripts" / "bb_3d.py") for root in roots):
         return None
 
@@ -500,21 +595,26 @@ def evaluate_payload(
     *,
     env: Mapping[str, str] | None = None,
     default_cwd: Path | None = None,
+    allow_process_cwd: bool = True,
 ) -> str | None:
     """Return blocked tool name (or full read-redirect message) if payload should be blocked."""
     active_env = os.environ if env is None else env
     if active_env.get("PRISM_BB_ACTIVE") == "1":
         return None
 
-    read_block = evaluate_read_payload(payload, default_cwd=default_cwd)
+    read_block = evaluate_read_payload(
+        payload, default_cwd=default_cwd, allow_process_cwd=allow_process_cwd
+    )
     if read_block is not None:
         return read_block
 
-    command, roots = extract_command_and_roots(payload)
+    command, roots = extract_command_and_roots(
+        payload, allow_process_cwd=allow_process_cwd, default_cwd=default_cwd
+    )
     if not command:
         return None
 
-    if not _has_bb_test(roots, default_cwd=default_cwd):
+    if not _has_bb_test(roots):
         return None
 
     return detect_bare_runner(command)
@@ -527,38 +627,59 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--harness",
-        choices=("claude", "cursor"),
+        choices=("claude", "cursor", "antigravity"),
         default="claude",
-        help="Host hook harness protocol (claude or cursor).",
+        help="Host hook harness protocol (claude, cursor, or antigravity).",
     )
     return parser
+
+
+def _write_utf8(text: str, *, stderr: bool = False) -> None:
+    stream = sys.stderr if stderr else sys.stdout
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        buf.write((text + "\n").encode("utf-8", errors="replace"))
+        buf.flush()
+    else:
+        print(text, file=stream)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    is_agy = args.harness == "antigravity"
+
+    def _allow() -> int:
+        if is_agy:
+            _write_utf8("{}")
+        return 0
 
     if os.environ.get("PRISM_BB_ACTIVE") == "1":
-        return 0
+        return _allow()
 
     try:
-        raw_stdin = sys.stdin.read()
+        buf = getattr(sys.stdin, "buffer", None)
+        raw_stdin = buf.read().decode("utf-8", errors="replace") if buf is not None else sys.stdin.read()
     except OSError:
-        return 0
+        return _allow()
 
     if not raw_stdin or not raw_stdin.strip():
-        return 0
+        return _allow()
 
     try:
         payload = json.loads(raw_stdin)
     except Exception:
-        return 0
+        return _allow()
 
-    blocked_tool = evaluate_payload(payload)
+    blocked_tool = evaluate_payload(payload, allow_process_cwd=not is_agy)
     if blocked_tool is None:
-        return 0
+        return _allow()
 
     msg = format_redirect_message(blocked_tool)
+    if is_agy:
+        _write_utf8(json.dumps({"decision": "deny", "reason": msg}, separators=(",", ":")))
+        return 0
+
     if args.harness == "cursor":
         user_msg = (
             "PromptPrism guard redirected a full 3D artifact read to scripts/bb_3d.py."
@@ -570,10 +691,10 @@ def main(argv: list[str] | None = None) -> int:
             "user_message": user_msg,
             "agent_message": msg,
         }
-        print(json.dumps(response, separators=(",", ":")))
+        _write_utf8(json.dumps(response, separators=(",", ":")))
         return 0
 
-    print(msg, file=sys.stderr)
+    _write_utf8(msg, stderr=True)
     return 2
 
 

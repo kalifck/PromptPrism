@@ -42,7 +42,7 @@ STRIKE2_TAIL_LINES = 10
 STRIKE2_LINE_CHARS = 240
 COLLAPSE_HTML_BYTES = 65_536
 
-VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd", "3d")
+VALID_KINDS = ("test", "typecheck", "lint", "build", "diff", "cmd", "3d", "gate")
 
 COLLAPSE_LOCKFILE_NAMES = frozenset(
     {
@@ -95,10 +95,13 @@ RE_PYTEST_STATS = re.compile(
 RE_FILE_LINE_PYTEST = re.compile(r"^([^\s:][^:\n]*\.py):(\d+):(?:\s*(.*))?$")
 RE_FILE_LINE_TB = re.compile(r'File "([^"]+)", line (\d+)')
 RE_DIAG_COLON = re.compile(
-    r"^\s*(?:-->\s+)?"
+    r"^\s*(?:-->\s+|(?:ERROR|WARN(?:ING)?|INFO)\s+)?"
     r"(?P<file>(?:[A-Za-z]:[\\/])?[^:\r\n]+?)"
     r":(?P<line>\d+)(?::(?P<col>\d+))?"
-    r"(?:(?::|\s+-)\s*(?P<msg>.*)|\s*)$"
+    r"(?:(?::|\s+-|\s+)\s*(?P<msg>.*)|\s*)$"
+)
+RE_DIAG_GITHUB = re.compile(
+    r"^::(?P<level>error|warning)\s+(?P<meta>[^:]+)::(?P<msg>.*)$"
 )
 RE_DIAG_PAREN = re.compile(
     r"^\s*"
@@ -322,7 +325,19 @@ def parse_test_output(raw_output: str, exit_code: int) -> dict[str, Any]:
 
 
 def _match_diagnostic_line(line: str) -> tuple[str, int, int | None, str] | None:
-    """Match generic `file:line(:col)` or `file(line,col)` diagnostic lines."""
+    """Match generic `file:line(:col)`, `file(line,col)`, or GitHub `::error ...::msg` lines."""
+    mg = RE_DIAG_GITHUB.match(line.strip())
+    if mg:
+        kv = dict(part.split("=", 1) for part in mg.group("meta").split(",") if "=" in part)
+        raw_file = kv.get("file", "").strip()
+        raw_line = kv.get("line", "").strip()
+        if raw_file and raw_line.isdigit() and _looks_like_path(raw_file):
+            col_s = kv.get("col", "").strip()
+            col = int(col_s) if col_s.isdigit() else None
+            title = kv.get("title", "").strip()
+            msg = mg.group("msg").strip()
+            full_msg = f"[{title}] {msg}" if title and title not in msg else msg
+            return (raw_file.replace("\\", "/"), int(raw_line), col, full_msg)
     for pattern in (RE_DIAG_PAREN, RE_DIAG_COLON):
         m = pattern.match(line)
         if not m:
@@ -712,7 +727,7 @@ def _resolve_invocation(
         resolved_kind = explicit_kind or prof_kind
         if resolved_cmd_str is None:
             resolved_cmd_str = prof_cmd
-        if not resolved_cmd_str and resolved_kind not in ("diff", "3d"):
+        if not resolved_cmd_str and resolved_kind not in ("diff", "3d", "gate"):
             raise ValueError(f"Profile {profile!r} has no command configured")
     elif custom_cmd is not None:
         resolved_kind = explicit_kind or "cmd"
@@ -732,6 +747,8 @@ def _resolve_invocation(
                 resolved_cmd_str = str(entry["cmd"])
             elif resolved_kind == "3d":
                 resolved_cmd_str = None  # built-in default: scripts/bb_3d.py --check
+            elif resolved_kind == "gate":
+                resolved_cmd_str = None  # built-in default: scripts/prism_gate.py --check
             else:
                 raise ValueError(
                     f"No command configured for --kind {resolved_kind!r}; "
@@ -756,6 +773,15 @@ def _resolve_invocation(
                 "install it via prism_init.py --with-3d or pass --cmd"
             )
         cmd = [sys.executable, str(bb_3d), "--check", *extra_args]
+        use_shell = False
+    elif resolved_kind == "gate":
+        gate = root / "scripts" / "prism_gate.py"
+        if not gate.is_file():
+            raise ValueError(
+                f"--kind gate needs scripts/prism_gate.py (not found under {root.as_posix()}); "
+                "install it via prism_init.py or pass --cmd"
+            )
+        cmd = [sys.executable, str(gate), "--check", *extra_args]
         use_shell = False
     else:
         has_tb = any(a == "--tb" or a.startswith("--tb=") for a in extra_args)
@@ -809,6 +835,9 @@ def _normalize_cmd_target(
     if kind == "3d":
         tail = " ".join(arg.replace("\\", "/") for arg in extra_args)
         return f"bb_3d --check {tail}".rstrip()
+    if kind == "gate":
+        tail = " ".join(arg.replace("\\", "/") for arg in extra_args)
+        return f"prism_gate --check {tail}".rstrip()
     targets: list[str] = []
     skip_next = False
     for arg in extra_args:
@@ -1482,7 +1511,15 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if not impacted_tests:
             el = time.monotonic() - t_ch
-            print(f"PASS [changed | 0 impacted tests ({len(changed_files)} changed) | {el:.2f}s]")
+            code_exts = frozenset({".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".json", ".html", ".css", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp"})
+            code_changed = [f for f in changed_files if Path(f).suffix.lower() in code_exts]
+            if code_changed:
+                print(
+                    f"WARN [changed | 0 Python tests mapped ({len(code_changed)} code/schema file(s) changed) "
+                    f"— run project gate | {el:.2f}s]"
+                )
+            else:
+                print(f"PASS [changed | 0 impacted tests ({len(changed_files)} changed) | {el:.2f}s]")
             return 0
         # A shell chain cannot safely accept arbitrary file names. Keep it as
         # the separate full gate and use argv for the changed-only pytest run.

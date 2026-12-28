@@ -35,7 +35,7 @@ import sys
 import time
 from typing import Any
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 FANOUT_COLLAPSE_THRESHOLD = 8  # Strictly > 8 (i.e. 9+ modules)
 MAX_IMPACT_LINES = 34
 MAX_MAP_BYTES = 11_800  # Strictly < 12,000 bytes (platform hard ceiling: 24,000)
@@ -73,6 +73,10 @@ SKIP_DIRS = frozenset(
         ".tox",
         ".eggs",
         "site-packages",
+        "output",
+        "scratch",
+        "exports",
+        "backups",
     }
 )
 
@@ -118,12 +122,83 @@ RE_RS_SYM = re.compile(
 )
 
 
+JS_BUILTIN_GLOBALS = frozenset(
+    {
+        "addEventListener", "removeEventListener", "devicePixelRatio", "location",
+        "history", "navigator", "document", "console", "Math", "JSON", "Date",
+        "Object", "Array", "String", "Number", "Boolean", "Promise", "Map", "Set",
+        "Error", "RegExp", "URL", "AudioContext", "CSS", "matchMedia", "innerWidth",
+        "innerHeight", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout",
+        "clearTimeout", "setInterval", "clearInterval", "fetch", "localStorage",
+        "sessionStorage", "performance", "crypto", "Event", "CustomEvent", "DataView",
+        "ArrayBuffer", "Float32Array", "Int32Array", "Uint32Array", "Uint16Array",
+        "Uint8Array", "TextDecoder", "TextEncoder", "WebGL2RenderingContext",
+        "Image", "Blob", "File", "FileReader", "Worker", "ResizeObserver",
+        "IntersectionObserver", "MutationObserver", "HTMLElement", "CanvasRenderingContext2D",
+    }
+)
+RE_JS_NAMED_IMPORT = re.compile(
+    r"""import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]"""
+)
+RE_JS_WINDOW_DEF = re.compile(
+    r"""(?:^|[^\w$.])(?:window|globalThis)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)"""
+)
+RE_JS_OBJ_ASSIGN_GLOBAL = re.compile(
+    r"""Object\.assign\(\s*(?:globalThis|window)\s*,\s*\{([^}]*)\}""",
+    re.DOTALL,
+)
+RE_JS_EXPORT_CONST = re.compile(
+    r"""^\s*export\s+(?:const|let|var)\s+([A-Z][A-Za-z0-9_$]*)\s*="""
+)
+
+
+def _strip_js_comments_strings(source: str) -> str:
+    """Linear-time JS comment and string-literal stripper (zero regex backtracking)."""
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+        elif ch in ("'", '"', "`"):
+            q = ch
+            out.append(" ")
+            i += 1
+            while i < n and source[i] != q:
+                if source[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i = min(n, i + 1)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
     """Zero-dep stdlib regex import & symbol extractor for JS/TS, C/C++, and Rust."""
     ext = Path(rel_posix).suffix.lower()
     raw_imports: list[str] = []
     symbols: list[dict[str, Any]] = []
     seen_syms: set[str] = set()
+    js_defs: list[str] = []
+    js_bridges: dict[str, str] = {}
+    js_refs: list[str] = []
     lines = source.splitlines()
 
     if ext in JS_TS_EXTS:
@@ -131,6 +206,18 @@ def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
             spec = (m.group(1) or m.group(2) or "").strip()
             if spec and spec not in raw_imports:
                 raw_imports.append(spec)
+        imported_from: dict[str, str] = {}
+        for m in RE_JS_NAMED_IMPORT.finditer(source):
+            spec = m.group(2).strip()
+            for part in m.group(1).split(","):
+                tok = part.strip()
+                if not tok:
+                    continue
+                local = tok.split(" as ")[-1].strip()
+                if local:
+                    imported_from[local] = spec
+        stripped = _strip_js_comments_strings(source)
+        def_set: set[str] = set()
         for ln, line in enumerate(lines, 1):
             if line.startswith((" ", "\t")):
                 continue
@@ -142,6 +229,37 @@ def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
                     "signature": line.strip()[:96].rstrip("{").strip(),
                     "lineno": ln, "public": line.lstrip().startswith("export") or m.group(1) in ("function", "class"),
                 })
+                if m.group(1) in ("class", "function") and m.group(2) not in JS_BUILTIN_GLOBALS:
+                    def_set.add(m.group(2))
+            mc = RE_JS_EXPORT_CONST.match(line)
+            if mc and mc.group(1) not in JS_BUILTIN_GLOBALS:
+                def_set.add(mc.group(1))
+        for m in RE_JS_WINDOW_DEF.finditer(stripped):
+            name = m.group(1)
+            if name not in JS_BUILTIN_GLOBALS and not name.startswith("_"):
+                def_set.add(name)
+        for m in RE_JS_OBJ_ASSIGN_GLOBAL.finditer(stripped):
+            for entry in m.group(1).split(","):
+                key = entry.strip().split(":", 1)[0].strip()
+                if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", key):
+                    continue
+                if key in JS_BUILTIN_GLOBALS or key.startswith("_"):
+                    continue
+                if key in imported_from:
+                    js_bridges[key] = imported_from[key]
+                else:
+                    def_set.add(key)
+        js_defs = sorted(def_set)
+        # Collect candidate referenced identifiers (window/globalThis props + PascalCase bare tokens).
+        ref_set: set[str] = set()
+        for m in re.finditer(r"(?:window|globalThis)\.([A-Za-z_$][A-Za-z0-9_$]*)", stripped):
+            if m.group(1) not in JS_BUILTIN_GLOBALS:
+                ref_set.add(m.group(1))
+        for m in re.finditer(r"(?<![.\w$])([A-Z][A-Za-z0-9_$]{3,})\b", stripped):
+            tok = m.group(1)
+            if not tok.isupper() and tok not in JS_BUILTIN_GLOBALS:
+                ref_set.add(tok)
+        js_refs = sorted(ref_set)
     elif ext in C_CPP_EXTS:
         for ln, line in enumerate(lines, 1):
             mi = RE_C_INCLUDE.match(line)
@@ -192,6 +310,9 @@ def _parse_non_python(source: str, rel_posix: str) -> dict[str, Any]:
         "raw_imports": raw_imports,
         "symbols": symbols,
         "base_classes": [],
+        "js_defs": js_defs,
+        "js_bridges": js_bridges,
+        "js_refs": js_refs,
     }
 
 
@@ -239,7 +360,7 @@ def _module_names_for_file(rel_posix: str) -> list[str]:
     return names
 
 
-def _format_args(args: ast.arguments) -> str:
+def _format_args(args: ast.arguments, *, max_len: int | None = 84) -> str:
     """Render concise function parameter signature using stdlib ast.unparse."""
     parts: list[str] = []
     posonly = list(args.posonlyargs)
@@ -281,8 +402,8 @@ def _format_args(args: ast.arguments) -> str:
         parts.append("**" + fmt_arg(args.kwarg))
 
     sig = ", ".join(parts)
-    if len(sig) > 84:
-        sig = sig[:81] + "..."
+    if max_len is not None and len(sig) > max_len:
+        sig = sig[: max_len - 3] + "..."
     return sig
 
 
@@ -532,7 +653,10 @@ class RepoGraph:
 
             patterns = [f"*{ext}" for ext in sorted(SOURCE_EXTS)]
             proc = subprocess.run(
-                ["git", "-C", str(self.root), "ls-files", "-z", "--", *patterns],
+                [
+                    "git", "-C", str(self.root), "ls-files",
+                    "--cached", "--others", "--exclude-standard", "-z", "--", *patterns,
+                ],
                 capture_output=True,
                 timeout=10,
                 shell=False,
@@ -766,6 +890,27 @@ class RepoGraph:
                             self.imports_map[rel_posix].add(base_target)
                             self.imported_by[base_target].add(rel_posix)
 
+        # Classic <script> JS unique-global & Object.assign(globalThis) bridge edges.
+        js_owners: dict[str, set[str]] = defaultdict(set)
+        for rel_posix, entry in self.files.items():
+            if Path(rel_posix).suffix.lower() not in JS_TS_EXTS:
+                continue
+            for sym in entry.get("js_defs", ()):
+                js_owners[sym].add(rel_posix)
+            for sym, spec in (entry.get("js_bridges") or {}).items():
+                resolved = self._resolve_non_python_import(rel_posix, spec)
+                js_owners[sym].add(resolved or rel_posix)
+        unique_js_owner = {sym: next(iter(owners)) for sym, owners in js_owners.items() if len(owners) == 1}
+        if unique_js_owner:
+            for rel_posix, entry in self.files.items():
+                if Path(rel_posix).suffix.lower() not in JS_TS_EXTS:
+                    continue
+                for ref in entry.get("js_refs", ()):
+                    owner = unique_js_owner.get(ref)
+                    if owner and owner != rel_posix:
+                        self.imports_map[rel_posix].add(owner)
+                        self.imported_by[owner].add(rel_posix)
+
         # Implicit pytest conftest.py fixture edges for test modules.
         conftests = {p for p in self.files if Path(p).name == "conftest.py"}
         for rel_posix in self.files:
@@ -818,6 +963,7 @@ class RepoGraph:
                     "source": _norm_rel(str(src), self.root),
                     "target": _norm_rel(str(dst), self.root),
                     "kind": str(item.get("kind") or item.get("type") or "coupling"),
+                    "severity": str(item.get("severity") or "medium").lower(),
                     "contract": str(
                         item.get("contract")
                         or item.get("note")
@@ -1150,6 +1296,78 @@ class RepoGraph:
         lines.extend(footer)
         return "\n".join(lines)
 
+    def render_impact_json(self, query: str) -> dict[str, Any]:
+        """Return structured impact topology metrics for deterministic routing."""
+        matched_files, sym_filter = self.resolve_query(query)
+        all_callers: set[str] = set()
+        all_deps: set[str] = set()
+        for f in matched_files:
+            all_callers.update(self.imported_by.get(f, set()))
+            all_deps.update(self.imports_map.get(f, set()))
+        all_callers -= set(matched_files)
+        all_deps -= set(matched_files)
+        couplings = self.matching_couplings(set(matched_files), symbol=sym_filter)
+        oracles = {f for f in matched_files if _is_test_oracle(f)}
+        frontier, seen = set(matched_files), set(matched_files)
+        for _ in range(2):
+            nxt = {c for node in frontier for c in self.imported_by.get(node, ())}
+            for node in frontier:
+                for e in self.couplings:
+                    if e["source"] == node or e["target"] == node:
+                        nxt.add(e["target"] if e["source"] == node else e["source"])
+            nxt -= seen
+            seen |= nxt
+            oracles.update(c for c in nxt if _is_test_oracle(c))
+            frontier = nxt
+        conv = {
+            n
+            for f in matched_files
+            if Path(f).stem not in ("__init__", "conftest")
+            for n in (f"test_{Path(f).stem}.py", f"{Path(f).stem}_test.py")
+        }
+        if conv:
+            oracles.update(c for c in self.files if Path(c).name in conv)
+        loc_by_file: dict[str, int] = {}
+        for f in matched_files:
+            fp = self.root / f
+            try:
+                loc_by_file[f] = len(fp.read_bytes().splitlines()) if fp.is_file() else 0
+            except OSError:
+                loc_by_file[f] = 0
+        n_c = len(all_callers) + len(couplings)
+        n_o = len(oracles)
+        env = (
+            "WAVE0_ADD_ORACLE_THEN_EDIT"
+            if n_o == 0
+            else ("DIRECT_SURGERY" if len(matched_files) <= 2 and n_c == 0 else "DIRECT_IF_INTERNAL | LOCK_CONTRACT_THEN_EDIT_SEQUENTIALLY")
+        )
+        return {
+            "query": query,
+            "symbol_filter": sym_filter,
+            "matched_files": matched_files,
+            "fan_in": len(all_callers),
+            "fan_out": len(all_deps),
+            "callers": sorted(all_callers),
+            "deps": sorted(all_deps),
+            "test_oracles_2hop": sorted(oracles),
+            "chokepoint": n_c >= 3,
+            "couplings": [
+                {
+                    "source": c["source"],
+                    "target": c["target"],
+                    "kind": c["kind"],
+                    "severity": c.get("severity", "medium"),
+                    "has_asserts": bool(c.get("asserts")),
+                    "bidirectional": c["bidirectional"],
+                    "symbols": c.get("symbols", []),
+                }
+                for c in couplings
+            ],
+            "active_adrs": _active_adr_lines(self.root, matched_files),
+            "loc_by_file": loc_by_file,
+            "envelope": env,
+        }
+
     def _one_hop_neighbors(self, file_set: set[str]) -> tuple[set[str], set[str]]:
         """Return (dependencies_and_fixtures_and_couplings, consumers_and_couplings) for a set."""
         deps: set[str] = set()
@@ -1426,8 +1644,84 @@ def _active_adr_lines(root: Path, files: list[str]) -> list[str]:
     return out
 
 
-def verify_couplings(root: Path) -> tuple[str, int]:
-    """Execute couplings.json `asserts` reading only referenced files. Returns (output, exit_code)."""
+def _extract_file_symbols_local(rel: str, text: str) -> set[str]:
+    """Fast file-local symbol extractor for coupling existence checks (no RepoGraph build)."""
+    ext = Path(rel).suffix.lower()
+    syms: set[str] = set()
+    if ext in (".py", ".pyi"):
+        try:
+            tree = ast.parse(text, filename=rel)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    syms.add(node.name)
+                elif isinstance(node, ast.ClassDef):
+                    syms.add(node.name)
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            syms.add(item.name)
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            syms.add(t.id)
+                            if t.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+                                for elt in node.value.elts:
+                                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                        syms.add(elt.value)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    syms.add(node.target.id)
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        syms.add(alias.asname or alias.name)
+            return syms
+        except SyntaxError:
+            pass
+    if ext in JS_TS_EXTS:
+        stripped = _strip_js_comments_strings(text)
+        for m in re.finditer(
+            r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?"
+            r"(?:function|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            stripped,
+            re.MULTILINE,
+        ):
+            syms.add(m.group(1))
+        for m in re.finditer(
+            r"^\s+(?:async\s+|static\s+|get\s+|set\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{",
+            stripped,
+            re.MULTILINE,
+        ):
+            if m.group(1) not in ("if", "for", "while", "switch", "catch", "function"):
+                syms.add(m.group(1))
+        for m in RE_JS_WINDOW_DEF.finditer(stripped):
+            syms.add(m.group(1))
+        for m in RE_JS_OBJ_ASSIGN_GLOBAL.finditer(stripped):
+            for entry in m.group(1).split(","):
+                k = entry.strip().split(":", 1)[0].strip()
+                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", k):
+                    syms.add(k)
+        for m in re.finditer(r"export\s*\{([^}]+)\}", stripped):
+            for entry in m.group(1).split(","):
+                tok = entry.strip().split(" as ")[-1].strip()
+                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", tok):
+                    syms.add(tok)
+        return syms
+    for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", text):
+        syms.add(m.group(1))
+    return syms
+
+
+def _path_or_glob_exists(root: Path, rel: str) -> bool:
+    if any(ch in rel for ch in ("*", "?", "[")):
+        return any(root.glob(rel))
+    return (root / rel).is_file()
+
+
+def verify_couplings(
+    root: Path,
+    *,
+    check_refs: bool = False,
+    strict: bool = False,
+) -> tuple[str, int]:
+    """Execute couplings.json `asserts` (plus optional file/symbol ref checks). Returns (output, exit_code)."""
     t0 = time.perf_counter()
     cpath = root / ".agents" / "couplings.json"
     try:
@@ -1435,29 +1729,83 @@ def verify_couplings(root: Path) -> tuple[str, int]:
     except Exception as exc:
         return f".agents/couplings.json:0: [COUPLING] parse error: {exc}\n1 errors (0 asserts checked)", 1
     items = (raw.get("couplings") or raw.get("edges") or []) if isinstance(raw, dict) else raw
+    entries = [it for it in (items if isinstance(items, list) else []) if isinstance(it, dict)]
     asserts = [
         a
-        for it in (items if isinstance(items, list) else [])
-        if isinstance(it, dict)
+        for it in entries
         for a in (it.get("asserts") or [])
         if isinstance(a, dict)
     ]
     texts: dict[str, str | None] = {}
+    file_syms: dict[str, set[str]] = {}
     errors: list[str] = []
+    passive_critical = 0
+
+    def _read_cached(rel: str) -> str | None:
+        if rel not in texts:
+            try:
+                texts[rel] = (root / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                texts[rel] = None
+        return texts[rel]
+
+    def _syms_cached(rel: str) -> set[str]:
+        if rel not in file_syms:
+            txt = _read_cached(rel)
+            file_syms[rel] = _extract_file_symbols_local(rel, txt) if txt is not None else set()
+        return file_syms[rel]
+
+    for it in entries:
+        sev = str(it.get("severity") or "").lower()
+        if sev == "critical" and not (it.get("asserts") or []):
+            passive_critical += 1
+        if not check_refs:
+            continue
+        src = _norm_rel(str(it.get("source") or it.get("from") or ""), root)
+        dst = _norm_rel(str(it.get("target") or it.get("to") or ""), root)
+        for endpoint in (src, dst):
+            if endpoint and not _path_or_glob_exists(root, endpoint):
+                errors.append(f"{endpoint}:0: [COUPLING] missing path in .agents/couplings.json")
+        declared = [str(s) for s in (it.get("symbols") or []) if str(s).strip()]
+        if declared:
+            code_endpoints = [
+                ep for ep in (src, dst)
+                if ep and not any(ch in ep for ch in ("*", "?", "["))
+                and Path(ep).suffix.lower() in SOURCE_EXTS
+                and (root / ep).is_file()
+            ]
+            if code_endpoints:
+                union_syms: set[str] = set()
+                for ep in code_endpoints:
+                    union_syms.update(_syms_cached(ep))
+                for sym in declared:
+                    if sym not in union_syms:
+                        errors.append(
+                            f"{code_endpoints[0]}:0: [COUPLING] missing symbol {sym!r} "
+                            f"(checked {', '.join(code_endpoints)})"
+                        )
 
     for a in asserts:
         name = str(a.get("name") or "assert")
         mode = str(a.get("mode") or "equal")
+        if mode == "exists":
+            for src in a.get("sources") or []:
+                f = _norm_rel(str(src.get("file", "")), root) if isinstance(src, dict) else "?"
+                if not _path_or_glob_exists(root, f):
+                    errors.append(f"{f}:0: [COUPLING] {name}: missing file")
+                    continue
+                req_syms = [str(s) for s in (src.get("symbols") or []) if str(s).strip()] if isinstance(src, dict) else []
+                if req_syms and not any(ch in f for ch in ("*", "?", "[")):
+                    found_syms = _syms_cached(f)
+                    for sym in req_syms:
+                        if sym not in found_syms:
+                            errors.append(f"{f}:0: [COUPLING] {name}: missing symbol {sym!r}")
+            continue
         results: list[tuple[str, list[tuple[str, int]]]] = []  # (file, [(value, line), ...])
         for src in a.get("sources") or []:
             f = _norm_rel(str(src.get("file", "")), root) if isinstance(src, dict) else "?"
             pat = str(src.get("pattern", "")) if isinstance(src, dict) else ""
-            if f not in texts:
-                try:
-                    texts[f] = (root / f).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    texts[f] = None
-            text = texts[f]
+            text = _read_cached(f)
             try:
                 rx = re.compile(pat, re.MULTILINE)
             except re.error as exc:
@@ -1494,14 +1842,18 @@ def verify_couplings(root: Path) -> tuple[str, int]:
                     line = next((ln for v, ln in mb if v not in set_a), mb[0][1])
                 errors.append(f"{fb}:{line}: [COUPLING] {name}: {fa}={va} != {fb}={vb}")
 
+    if strict and passive_critical:
+        errors.append(f".agents/couplings.json:0: [COUPLING] {passive_critical} critical coupling(s) have 0 asserts")
+
     ms = int(round((time.perf_counter() - t0) * 1000))
     if errors:
         shown = errors[:MAX_COUPLING_ERRORS]
         shown.append(f"{len(errors)} errors ({len(asserts)} asserts checked)")
         return "\n".join(shown), 1
+    warn_tag = f" | WARN: {passive_critical} passive critical" if (passive_critical and check_refs) else ""
     if not asserts:
-        return f"PASS [couplings | 0 asserts (passive only) | {ms}ms]", 0
-    return f"PASS [couplings | {len(asserts)} asserts | {ms}ms]", 0
+        return f"PASS [couplings | 0 asserts (passive only){warn_tag} | {ms}ms]", 0
+    return f"PASS [couplings | {len(asserts)} asserts{warn_tag} | {ms}ms]", 0
 
 
 _BRACE_STRIP = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`|//.*$')
@@ -1518,8 +1870,8 @@ def _outline_python(source: str) -> list[str]:
     tree = ast.parse(source)
     out: list[str] = []
 
-    def doc(node: ast.AST) -> str:
-        d = (ast.get_docstring(node) or "").strip()  # type: ignore[arg-type]
+    def doc(node: ast.AsyncFunctionDef | ast.FunctionDef | ast.ClassDef | ast.Module) -> str:
+        d = (ast.get_docstring(node) or "").strip()
         first = d.splitlines()[0] if d else ""
         return f"  # {first[:57] + '...' if len(first) > 60 else first}" if first else ""
 
@@ -1559,6 +1911,111 @@ def _outline_braces(lines: list[str]) -> list[str]:
                 out.append(f"L{i} {'  ' * depth}{text[:110]}")
         depth = max(0, depth + code.count("{") - code.count("}"))
     return out
+
+
+RE_JS_SHAPE_LINE = re.compile(
+    r"\b(?:DataView|Float32Array|Float64Array|Int32Array|Uint32Array|Uint16Array|Uint8Array|STRIDE|BYTES|MAX_[A-Z_]+|0x[0-9a-fA-F]{4,})\b"
+)
+
+
+def _skeleton_python(source: str) -> list[str]:
+    """Body-blind, data-shape-aware Python skeleton (fields, schema constants, untruncated defs)."""
+    tree = ast.parse(source)
+    out: list[str] = []
+
+    def doc(node: ast.AsyncFunctionDef | ast.FunctionDef | ast.ClassDef | ast.Module) -> str:
+        d = (ast.get_docstring(node) or "").strip()
+        first = d.splitlines()[0] if d else ""
+        return f"  # {first[:77] + '...' if len(first) > 80 else first}" if first else ""
+
+    def walk(body: list[ast.stmt], depth: int, emit_fields: bool = False) -> None:
+        pad = "  " * depth
+        for node in body:
+            if depth == 0 and isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [t.id for t in targets if isinstance(t, ast.Name) and re.fullmatch(r"_?[A-Z][A-Z0-9_]{2,}", t.id)]
+                if names:
+                    ann = f": {ast.unparse(node.annotation)}" if isinstance(node, ast.AnnAssign) and node.annotation is not None else ""
+                    val = ast.unparse(node.value) if node.value is not None else ""
+                    val_s = f" = {val if len(val) <= 180 else val[:177] + '...'}" if val else ""
+                    out.append(f"L{node.lineno} {', '.join(names)}{ann}{val_s}")
+            elif emit_fields and isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                ann = ast.unparse(node.annotation) if node.annotation is not None else ""
+                val = f" = {ast.unparse(node.value)[:60]}" if node.value is not None else ""
+                out.append(f"{pad}L{node.lineno} {node.target.id}: {ann}{val}")
+            elif emit_fields and isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and not t.id.startswith("__"):
+                        val = ast.unparse(node.value)[:60] if node.value is not None else ""
+                        out.append(f"{pad}L{node.lineno} {t.id} = {val}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kw = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
+                out.append(f"{pad}L{node.lineno}-{node.end_lineno} {kw} {node.name}({_format_args(node.args, max_len=None)}){ret}{doc(node)}")
+            elif isinstance(node, ast.ClassDef):
+                bases = [ast.unparse(b) for b in node.bases]
+                decs = [ast.unparse(d) for d in node.decorator_list]
+                is_shape = any("dataclass" in d for d in decs) or any(
+                    k in b for b in bases for k in ("TypedDict", "NamedTuple", "Enum", "IntEnum", "Protocol")
+                )
+                base_s = f"({', '.join(bases)})" if bases else ""
+                tag = " [shape]" if is_shape else ""
+                out.append(f"{pad}L{node.lineno}-{node.end_lineno} class {node.name}{base_s}{tag}{doc(node)}")
+                walk(node.body, depth + 1, emit_fields=is_shape)
+
+    walk(tree.body, 0, emit_fields=False)
+    return out
+
+
+def _skeleton_js(lines: list[str]) -> list[str]:
+    """Body-blind JS/TS skeleton with exports, window/globalThis bindings, methods, and binary shape hints."""
+    out = _outline_braces(lines)
+    seen = set(out)
+    shape_hits = 0
+    for i, line in enumerate(lines, start=1):
+        s = line.strip()
+        if not s or s.startswith(("//", "/*", "*")):
+            continue
+        is_global = bool(RE_JS_WINDOW_DEF.search(s) or "Object.assign(globalThis" in s or "Object.assign(window" in s)
+        is_shape = bool(RE_JS_SHAPE_LINE.search(s)) and shape_hits < 24
+        if is_global or is_shape:
+            entry = f"L{i} [shape] {s[:140]}"
+            if entry not in seen:
+                out.append(entry)
+                seen.add(entry)
+                if is_shape:
+                    shape_hits += 1
+    out.sort(key=lambda ln: int(ln.split()[0][1:].split("-")[0]) if ln.startswith("L") else 0)
+    return out
+
+
+def render_skeleton(root: Path, file_args: list[str], *, max_bytes: int = 4800) -> tuple[str, int]:
+    """Render body-blind, data-shape-aware skeletons for 1+ files under a fair byte budget."""
+    if not file_args:
+        return "SKELETON ERROR: pass at least one file path", 2
+    per_file_cap = max(512, max_bytes // max(1, len(file_args)))
+    chunks: list[str] = []
+    for raw in file_args:
+        rel = _norm_rel(raw, root)
+        path = Path(rel) if Path(rel).is_absolute() else root / rel
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            chunks.append(f"# SKELETON ERROR {rel}: {exc.strerror or exc}")
+            continue
+        lines = source.splitlines()
+        if rel.endswith((".py", ".pyi")):
+            try:
+                entries = _skeleton_python(source)
+            except (SyntaxError, ValueError):
+                entries = [f"L{i} {ln.rstrip()[:120]}" for i, ln in enumerate(lines, 1) if RE_CLASS.match(ln) or RE_DEF.match(ln)]
+        elif Path(rel).suffix.lower() in JS_TS_EXTS:
+            entries = _skeleton_js(lines)
+        else:
+            entries = _outline_braces(lines)
+        block = "\n".join([f"# SKELETON {rel} ({len(lines)} lines)", *entries[:OUTLINE_MAX_ENTRIES]])
+        chunks.append(_bounded(block, per_file_cap))
+    return _bounded("\n\n".join(chunks), max_bytes), 0
 
 
 def render_outline(root: Path, file_arg: str) -> tuple[str, int]:
@@ -1760,7 +2217,11 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         "lock_check": None,
         "write_map": False,
         "verify_couplings": False,
+        "check_refs": False,
+        "strict_couplings": False,
+        "json": False,
         "outline": None,
+        "skeleton": None,
         "slice": None,
         "context": None,
         "max_bytes": None,
@@ -1794,6 +2255,18 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             opts["verify_couplings"] = True
             i += 1
             continue
+        if tok == "--check-refs":
+            opts["check_refs"] = True
+            i += 1
+            continue
+        if tok == "--strict-couplings":
+            opts["strict_couplings"] = True
+            i += 1
+            continue
+        if tok == "--json":
+            opts["json"] = True
+            i += 1
+            continue
         if tok in ("--slice", "--context", "--max-bytes"):
             if i + 1 >= len(argv):
                 raise ValueError(f"{tok} requires a value")
@@ -1810,6 +2283,17 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
                 raise ValueError("--outline requires a file path")
             opts["outline"] = argv[i + 1]
             i += 2
+            continue
+        if tok == "--skeleton":
+            sfiles: list[str] = []
+            j = i + 1
+            while j < len(argv) and not argv[j].startswith("-"):
+                sfiles.append(argv[j])
+                j += 1
+            if not sfiles:
+                raise ValueError("--skeleton requires at least one file path")
+            opts["skeleton"] = sfiles
+            i = j
             continue
         if tok == "--graduate-adr":
             if i + 1 >= len(argv):
@@ -1915,7 +2399,7 @@ def main(argv: list[str] | None = None) -> int:
                         elapsed_ms=round((time.monotonic() - t0) * 1000))
         return rc
 
-    aux = opts["verify_couplings"] or opts["outline"] or opts["graduate_adr"]
+    aux = opts["verify_couplings"] or opts["outline"] or opts["skeleton"] or opts["graduate_adr"]
     if opts["help"] or not (opts["impact"] or opts["lock_check"] or opts["write_map"] or aux):
         print(_usage().rstrip())
         return 0 if opts["help"] else 2
@@ -1926,8 +2410,18 @@ def main(argv: list[str] | None = None) -> int:
     aux_results: list[tuple[str, int]] = []
     if opts["outline"]:
         aux_results.append(render_outline(aux_root, opts["outline"]))
+    if opts["skeleton"]:
+        aux_results.append(
+            render_skeleton(aux_root, opts["skeleton"], max_bytes=opts["max_bytes"] or 4800)
+        )
     if opts["verify_couplings"]:
-        aux_results.append(verify_couplings(aux_root))
+        aux_results.append(
+            verify_couplings(
+                aux_root,
+                check_refs=bool(opts["check_refs"]),
+                strict=bool(opts["strict_couplings"]),
+            )
+        )
     if opts["graduate_adr"]:
         aux_results.append(
             graduate_adr(
@@ -1951,9 +2445,12 @@ def main(argv: list[str] | None = None) -> int:
     corpus_bytes = graph.corpus_source_bytes()
 
     if opts["impact"]:
-        out = graph.render_impact(opts["impact"], compact=bool(opts["max_bytes"]))
-        if opts["max_bytes"]:
-            out = _bounded(out, opts["max_bytes"])
+        if opts["json"]:
+            out = json.dumps(graph.render_impact_json(opts["impact"]), indent=2)
+        else:
+            out = graph.render_impact(opts["impact"], compact=bool(opts["max_bytes"]))
+            if opts["max_bytes"]:
+                out = _bounded(out, opts["max_bytes"])
         print(out)
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         target_key, nb_bytes, meta = graph.impact_telemetry_meta(opts["impact"])

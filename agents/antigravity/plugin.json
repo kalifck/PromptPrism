@@ -1,12 +1,15 @@
 {
   "name": "prompt-prism",
   "displayName": "PromptPrism",
-  "description": "Solo by default. Inspect bounded source slices, run focused checks and review changes inline.",
-  "version": "2.4.0",
+  "description": "Single-stack deterministic quality gate and asymmetric review loop (prism-loop): 0-token AST/analyzer gates, data-shape Stage-0 packets, arch-watchdog, and proof-gated diff-falsifier.",
+  "version": "3.0.0",
   "suggestedPrompts": [
-    "Use [SNIPER] to fix the selected symbol and run a focused check.",
-    "Use [COOK] to implement this change sequentially with zero helpers.",
-    "Use [REDTEAM] to challenge this design inline.",
-    "Run /baton before /compact."
-  ]
+    "Run prism-loop pre-flight route and deterministic gate on my changes",
+    "Use [WATCHDOG] to lock an architectural contract before editing",
+    "Run /baton before /compact"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kalifck/PromptPrism.git"
+  }
 }

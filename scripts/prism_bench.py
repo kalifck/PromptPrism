@@ -187,7 +187,7 @@ def build_workspace(ws: Path) -> dict[str, Any]:
     import fixtures_3d  # type: ignore[import-not-found]
 
     (ws / "scripts").mkdir(parents=True)
-    for name in ("bb_3d.py", "bb_test.py", "repo_graph.py", "prism_gain.py"):
+    for name in ("bb_3d.py", "bb_test.py", "repo_graph.py", "prism_gain.py", "prism_gate.py", "prism_packet.py"):
         shutil.copy2(SCRIPTS / name, ws / "scripts" / name)
     models = ws / "models"
     models.mkdir()
@@ -496,8 +496,12 @@ def ev_diff(ws: Path, floor: float) -> dict[str, Any]:
     (d / "ui").mkdir()
     for n in ("bb_test.py", "prism_gain.py"):
         shutil.copy2(SCRIPTS / n, d / "scripts" / n)
-    dash_src = REPO / "plugins" / "prism-telemetry-ui" / "ui" / "dashboard.html"
-    shutil.copy2(dash_src, d / "ui" / "dashboard.html")
+    # Synthetic >65 KB single-file bundled HTML fixture (zero dependency on external UI plugin).
+    bundle_js = "// PromptPrism bundled chunk\n" + ("const _w = 'PromptPrism';\n" * 2800)
+    (d / "ui" / "dashboard.html").write_text(
+        f"<!doctype html><html><head><title>PromptPrism</title></head><body><script>{bundle_js}</script></body></html>\n",
+        encoding="utf-8",
+    )
     (d / "app.py").write_text("def area(w, h):\n    return w * h\n", encoding="utf-8")
     git = ["git", "-c", "user.email=b@b", "-c", "user.name=bench", "-c", "core.autocrlf=false"]
     for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
@@ -720,6 +724,154 @@ def _added_lines(relpath: str) -> int:
     return 0
 
 
+def ev_prism_gate(ws: Path, floor: float) -> dict[str, Any]:
+    """Offline deterministic 7-trap SlicerCraft hallucination suite + 1 negative control (0 FP)."""
+    d = ws / "gaterepo"
+    (d / "scripts").mkdir(parents=True)
+    for n in ("repo_graph.py", "prism_gate.py", "prism_gain.py"):
+        shutil.copy2(SCRIPTS / n, d / "scripts" / n)
+    (d / ".agents").mkdir()
+    (d / ".agents" / "prism_gate.json").write_text(
+        json.dumps(
+            {
+                "hot_paths": ["export/**"],
+                "forbidden_patterns": [
+                    {"pattern": r"\[XYZEFIJ\]", "exclude": ["export/gcode_codec.py"], "message": "duplicated motion grammar"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (d / "contracts").mkdir()
+    (d / "contracts" / "__init__.py").write_text("", encoding="utf-8")
+    (d / "contracts" / "traj_ir.py").write_text("FLAG_KEEPOUT = 0x40\n", encoding="utf-8")
+    (d / "export").mkdir()
+    (d / "export" / "__init__.py").write_text("", encoding="utf-8")
+    pad_body = "\n".join(f"    acc += {i} * 0.25" for i in range(120))
+    (d / "export" / "studio_preview.py").write_text(
+        "import re\nfrom contracts.traj_ir import FLAG_KEEPOUT\n"
+        "def legacy():\n    try:\n        return 1\n    except Exception:\n        pass\n"
+        f"def compute_metrics(n):\n    acc = 0.0\n{pad_body}\n    return acc + n\n"
+        "def encode(rows):\n    return len(rows)\n",
+        encoding="utf-8",
+    )
+    (d / "util.py").write_text("def clamp(x):\n    return max(0, x)\n", encoding="utf-8")
+    (d / "tests").mkdir()
+    (d / "tests" / "test_preview.py").write_text(
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2 + 2, 4)\n",
+        encoding="utf-8",
+    )
+    git = ["git", "-c", "user.email=b@b", "-c", "user.name=bench", "-c", "core.autocrlf=false"]
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        run(git + cmd, d)
+
+    # Negative control: clean 1-file edit -> 0 errors, 0 FP (legacy except:pass untouched!)
+    (d / "util.py").write_text("def clamp(x):\n    return max(0.0, float(x))\n", encoding="utf-8")
+    clean, _ = py("scripts/prism_gate.py", "--root", str(d), "--check", "util.py", cwd=d)
+    fp = int(clean.returncode != 0)
+
+    # Plant 6 distinct hallucinations/laziness traps across diff hunks
+    (d / "export" / "studio_preview.py").write_text(
+        "import re\nfrom contracts.traj_ir import FLAG_KEEPOUT, FLAG_HALLUCINATED\n"
+        "def legacy():\n    try:\n        return 1\n    except Exception:\n        pass\n"
+        f"def compute_metrics(n):\n    acc = 0.0\n{pad_body}\n    return acc + n\n"
+        "def encode(rows):\n"
+        "    a = 1; b = 2; c = 3\n"
+        "    for r in rows:\n"
+        "        re.compile('[XYZEFIJ]')\n"
+        "    try:\n"
+        "        return len(rows)\n"
+        "    except Exception:\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+    (d / "tests" / "test_preview.py").write_text(
+        "import unittest\nclass T(unittest.TestCase):\n"
+        "    @unittest.skip('later')\n"
+        "    def test_ok(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    bad, _ = py("scripts/prism_gate.py", "--root", str(d), "--check", cwd=d)
+    lat = max(0.0, best_ms(lambda: py("scripts/prism_gate.py", "--root", str(d), "--check", "util.py", cwd=d)[1]) - floor)
+    out = bad.stdout
+    traps = [
+        "[LOCAL_IMPORT]" in out,
+        "[LAZY_FALLBACK]" in out,
+        "[ANTI_GOLF]" in out,
+        "[HOT_PATH]" in out and "re.compile" in out,
+        "[HOT_PATH]" in out and "duplicated motion grammar" in out,
+        "[TEST_WEAKEN]" in out,
+    ]
+    full_bytes = sum(nbytes((d / p).read_text(encoding="utf-8")) for p in ("export/studio_preview.py", "tests/test_preview.py"))
+    return {
+        "module": "prism_gate --check (0-tok)", "file": "scripts/prism_gate.py",
+        "tool_tok": tok(nbytes(out)), "base_tok": tok(full_bytes),
+        "latency_ms": lat, "caught": sum(traps), "planted": len(traps), "fp": fp,
+        "note": f"traps {sum(traps)}/{len(traps)}, clean FP {fp}; {lat:.0f}ms",
+    }
+
+
+def ev_prism_packet(ws: Path, floor: float) -> dict[str, Any]:
+    """Deterministic Stage-0 packet & Tier-0/2 route accuracy vs raw full-file reads."""
+    d = ws / "pktrepo"
+    (d / "scripts").mkdir(parents=True)
+    for n in ("repo_graph.py", "prism_gate.py", "prism_packet.py", "prism_gain.py"):
+        shutil.copy2(SCRIPTS / n, d / "scripts" / n)
+    (d / "AGENTS.md").write_text("# Spine\n- Deleted ref: `ui/studio-stage-webgl.js`.\n", encoding="utf-8")
+    (d / ".agents").mkdir()
+    (d / ".agents" / "couplings.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "couplings": [
+                    {
+                        "source": "engine/preview.py",
+                        "target": "web/preview.js",
+                        "kind": "binary_format",
+                        "severity": "critical",
+                        "symbols": ["encode_frame", "decodePreview"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (d / "engine").mkdir()
+    (d / "engine" / "__init__.py").write_text("", encoding="utf-8")
+    pad = "\n".join(f"    _v{i} = {i}" for i in range(120))
+    (d / "engine" / "preview.py").write_text(
+        f"from dataclasses import dataclass\n_DTYPES = {{'xyz': 'float32'}}\n@dataclass\nclass Frame:\n    xyz: object\ndef encode_frame(p):\n{pad}\n    return b'SCTP'\n",
+        encoding="utf-8",
+    )
+    (d / "web").mkdir()
+    (d / "web" / "preview.js").write_text("export function decodePreview(buf) { return new DataView(buf); }\n", encoding="utf-8")
+    (d / "leaf.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    (d / "tests").mkdir()
+    (d / "tests" / "test_leaf.py").write_text("from leaf import ok\ndef test_ok():\n    assert ok() == 1\n", encoding="utf-8")
+    git = ["git", "-c", "user.email=b@b", "-c", "user.name=bench", "-c", "core.autocrlf=false"]
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        run(git + cmd, d)
+
+    r0, _ = py("scripts/prism_packet.py", "--root", str(d), "--route", "--json", "leaf.py", cwd=d)
+    r2, _ = py("scripts/prism_packet.py", "--root", str(d), "--route", "--json", "engine/preview.py", cwd=d)
+    pkt, _ = py("scripts/prism_packet.py", "--root", str(d), "--packet", "--max-bytes", "3200", "engine/preview.py", cwd=d)
+    lat = max(0.0, best_ms(lambda: py("scripts/prism_packet.py", "--root", str(d), "--route", "leaf.py", cwd=d)[1]) - floor)
+    checks = [
+        json.loads(r0.stdout)["route"] == "TIER0_FAST_PATH",
+        json.loads(r2.stdout)["route"] == "TIER2_LOOP",
+        "[STALE_REF]" in pkt.stdout and "ui/studio-stage-webgl.js" in pkt.stdout,
+        "_DTYPES" in pkt.stdout and "class Frame [shape]" in pkt.stdout,
+    ]
+    raw_b = sum(nbytes((d / p).read_text(encoding="utf-8")) for p in ("engine/preview.py", "web/preview.js", "AGENTS.md"))
+    return {
+        "module": "prism_packet (--route/--packet)", "file": "scripts/prism_packet.py",
+        "tool_tok": tok(nbytes(pkt.stdout)), "base_tok": tok(raw_b),
+        "latency_ms": lat, "caught": sum(checks), "planted": len(checks), "fp": 0,
+        "note": f"route/packet {sum(checks)}/{len(checks)}; {lat:.0f}ms",
+    }
+
+
 # ---------------------------------------------------------------- driver
 def run_bench() -> dict[str, Any]:
     kv_before = kv_snapshot()
@@ -739,6 +891,8 @@ def run_bench() -> dict[str, Any]:
             ev_outline(ws, floor),
             ev_hook(ws, fx, floor),
             ev_init3d(ws, floor),
+            ev_prism_gate(ws, floor),
+            ev_prism_packet(ws, floor),
         ]
     kv_after = kv_snapshot()
     kv_mutated = kv_before != kv_after

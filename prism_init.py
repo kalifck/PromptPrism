@@ -2,15 +2,13 @@
 """PromptPrism v2 — Portable Zero-Dependency Antigravity Workspace Installer.
 
 Usage:
-  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-ui] [--with-hooks] [--with-3d] [--dry-run] [--force-scripts] [--migrate-solo]
+  python prism_init.py --target <workspace_path> [--install-global-rule] [--with-hooks] [--with-3d] [--dry-run] [--force-scripts] [--migrate-solo]
 
-Safely installs deterministic PromptPrism v2 customizations (`prompt-prism.md`,
-`scout-medic.md`, `skills/baton/SKILL.md`, `scripts/repo_graph.py`, `scripts/bb_test.py`,
-`scripts/prism_gain.py`) into a target workspace and non-destructively scaffolds
-`.agents/founder_dna.md`, `.agents/couplings.json`, `.blackbox/BATON.md`, and `.gitignore`
-(`.blackbox/`). Optional MCP App telemetry dashboard (`prism-telemetry-ui`) is opt-in via
-`--with-ui` so CLI-only workspaces pay zero MCP schema tokens by default. Never overwrites
-existing `AGENTS.md`, `.agents/founder_dna.md`, or `~/.gemini/AGENTS.md`.
+Safely installs deterministic PromptPrism customizations (`scripts/repo_graph.py`,
+`scripts/bb_test.py`, `scripts/prism_gain.py`) into a target workspace and non-destructively
+scaffolds `.agents/founder_dna.md`, `.agents/couplings.json`, `.blackbox/BATON.md`, and
+`.gitignore` (`.blackbox/`). Never overwrites existing `AGENTS.md`, `.agents/founder_dna.md`,
+or `~/.gemini/AGENTS.md`.
 
 `--with-hooks` registers PreToolUse guards for Claude Code (`Bash` + `Read`, per-matcher
 idempotent upgrade), Cursor, and OpenCode. (Google Antigravity and Codex CLI do not execute
@@ -26,17 +24,33 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 from typing import Any
 
 KIT_ROOT = Path(__file__).resolve().parent
 RULE_BYTE_LIMIT = 16_000
 
-# Deterministic Antigravity customization files (created or updated cleanly).
+# Deterministic Antigravity customization files (v3: 2 dedicated read-only subagents + skills).
 CUSTOMIZATION_FILES: tuple[tuple[str, str], ...] = (
-    ("agents/antigravity/agents/prompt-prism.md", ".agents/agents/prompt-prism.md"),
-    ("agents/antigravity/agents/scout-medic.md", ".agents/agents/scout-medic.md"),
+    ("agents/antigravity/agents/arch-watchdog.md", ".agents/agents/arch-watchdog.md"),
+    ("agents/antigravity/agents/diff-falsifier.md", ".agents/agents/diff-falsifier.md"),
     ("agents/antigravity/skills/baton/SKILL.md", ".agents/skills/baton/SKILL.md"),
+    ("agents/antigravity/skills/baton/resources/BATON.template.md", ".agents/skills/baton/resources/BATON.template.md"),
+    ("agents/antigravity/skills/prism-loop/SKILL.md", ".agents/skills/prism-loop/SKILL.md"),
+)
+
+# Unified global Antigravity plugin bundle (`~/.gemini/config/plugins/prompt-prism/`).
+GLOBAL_PLUGIN_FILES: tuple[tuple[str, str, bool], ...] = (
+    ("agents/antigravity/plugin.json", "plugin.json", False),
+    ("agents/antigravity/hooks.json", "hooks.json", False),
+    ("templates/hooks/prism_guard.py", "hooks/prism_guard.py", True),
+    ("agents/antigravity/rules/context-hygiene.md", "rules/context-hygiene.md", False),
+    ("agents/antigravity/skills/baton/SKILL.md", "skills/baton/SKILL.md", False),
+    ("agents/antigravity/skills/baton/resources/BATON.template.md", "skills/baton/resources/BATON.template.md", False),
+    ("agents/antigravity/skills/prism-loop/SKILL.md", "skills/prism-loop/SKILL.md", False),
+    ("agents/antigravity/agents/arch-watchdog.md", "agents/arch-watchdog.md", False),
+    ("agents/antigravity/agents/diff-falsifier.md", "agents/diff-falsifier.md", False),
 )
 
 # Deterministic helper scripts (installed if missing; updated on diff only with --force-scripts).
@@ -44,6 +58,8 @@ SCRIPT_FILES: tuple[tuple[str, str], ...] = (
     ("scripts/repo_graph.py", "scripts/repo_graph.py"),
     ("scripts/bb_test.py", "scripts/bb_test.py"),
     ("scripts/prism_gain.py", "scripts/prism_gain.py"),
+    ("scripts/prism_gate.py", "scripts/prism_gate.py"),
+    ("scripts/prism_packet.py", "scripts/prism_packet.py"),
 )
 
 # Optional 3D artifact checker (installed ONLY when --with-3d is passed; same sync as scripts).
@@ -55,27 +71,6 @@ SCAFFOLD_FILES: tuple[tuple[str, str], ...] = (
     ("templates/couplings.template.json", ".agents/couplings.json"),
     ("templates/BATON.template.md", ".blackbox/BATON.md"),
 )
-
-# Optional MCP App UI plugin files (installed ONLY when --with-ui is passed).
-UI_PLUGIN_FILES: tuple[tuple[str, str, bool], ...] = (
-    (
-        "plugins/prism-telemetry-ui/plugin.json",
-        ".agents/plugins/prism-telemetry-ui/plugin.json",
-        False,
-    ),
-    (
-        "plugins/prism-telemetry-ui/server.py",
-        ".agents/plugins/prism-telemetry-ui/server.py",
-        True,
-    ),
-    (
-        "plugins/prism-telemetry-ui/ui/dashboard.html",
-        ".agents/plugins/prism-telemetry-ui/ui/dashboard.html",
-        False,
-    ),
-)
-UI_MCP_CONFIG_SRC_REL = "plugins/prism-telemetry-ui/mcp_config.json"
-UI_MCP_CONFIG_DST_REL = ".agents/plugins/prism-telemetry-ui/mcp_config.json"
 
 # Optional cross-harness shell guard hooks (installed ONLY when --with-hooks is passed).
 HOOK_FILES: tuple[tuple[str, str, bool], ...] = (
@@ -182,18 +177,6 @@ def _sync_bytes(
 
 def _python_cmd() -> str:
     return "python" if os.name == "nt" else "python3"
-
-
-def _render_ui_mcp_config(src: Path) -> bytes:
-    """Adapt python command cleanly for Windows (`python`) vs POSIX (`python3`)."""
-    data = json.loads(src.read_text(encoding="utf-8"))
-    py_cmd = _python_cmd()
-    servers = data.get("mcpServers")
-    if isinstance(servers, dict):
-        for cfg in servers.values():
-            if isinstance(cfg, dict) and cfg.get("command") in ("python", "python3"):
-                cfg["command"] = py_cmd
-    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
 
 
 def _has_claude_guard(entries: list[Any]) -> bool:
@@ -435,11 +418,12 @@ def _migrate_solo(path: Path, kit_root: Path, dry_run: bool) -> dict[str, str]:
     text = original.decode("utf-8")
     marker = "<!-- PromptPrism SOLO v2.4 -->"
     result = {"action": "SKIP", "path": str(path), "detail": "no legacy routing matched"}
-    if marker in text or "## 5. PromptPrism v2.4 workflow" in text:
+    if marker in text or "## 5. PromptPrism v3 workflow" in text or "## 5. PromptPrism v2.4 workflow" in text:
         result["detail"] = "SOLO already installed"
         return result
     template = (kit_root / AGENTS_TEMPLATE_REL).read_text(encoding="utf-8")
-    policy = template.split("## 5. PromptPrism v2.4 workflow\n", 1)[1].strip()
+    split_hdr = "## 5. PromptPrism v3 workflow\n" if "## 5. PromptPrism v3 workflow\n" in template else "## 5. PromptPrism v2.4 workflow\n"
+    policy = template.split(split_hdr, 1)[1].strip()
     lines = []
     changed = protected = False
     for raw in text.splitlines(keepends=True):
@@ -486,7 +470,6 @@ def install_workspace(
     target: Path,
     *,
     install_global_rule: bool = False,
-    with_ui: bool = False,
     with_hooks: bool = False,
     with_3d: bool = False,
     dry_run: bool = False,
@@ -589,33 +572,7 @@ def install_workspace(
     # 5. Ensure .blackbox/ is gitignored
     actions.append(_ensure_gitignore_blackbox(target_abs, dry_run=dry_run))
 
-    # 6. Optional MCP App telemetry UI plugin (opt-in via --with-ui; 0 MCP tokens by default)
-    if with_ui:
-        for src_rel, dst_rel, is_exec in UI_PLUGIN_FILES:
-            actions.append(
-                _sync_file(
-                    kit_root / src_rel,
-                    target_abs / dst_rel,
-                    allow_overwrite=True,
-                    dry_run=dry_run,
-                    executable=is_exec,
-                )
-            )
-        mcp_src = kit_root / UI_MCP_CONFIG_SRC_REL
-        mcp_dst = target_abs / UI_MCP_CONFIG_DST_REL
-        if _same_path(mcp_src, mcp_dst):
-            actions.append({"action": "SKIP", "path": str(mcp_dst), "detail": "same as kit source"})
-        else:
-            actions.append(
-                _sync_bytes(
-                    _render_ui_mcp_config(mcp_src),
-                    mcp_dst,
-                    allow_overwrite=True,
-                    dry_run=dry_run,
-                )
-            )
-
-    # 7. Optional shell guard hooks (opt-in via --with-hooks; zero hook files when omitted)
+    # 6. Optional shell guard hooks (opt-in via --with-hooks; zero hook files when omitted)
     if with_hooks:
         py_cmd = _python_cmd()
         for src_rel, dst_rel, is_exec in HOOK_FILES:
@@ -664,30 +621,145 @@ def install_workspace(
     return actions
 
 
+def _remove_path(path: Path, *, dry_run: bool, reason: str) -> dict[str, str]:
+    if not path.exists() and not path.is_symlink():
+        return {"action": "SKIP", "path": str(path), "detail": "not present"}
+    if not dry_run:
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as exc:
+            if path.is_dir() and not path.is_symlink():
+                for root, dirs, files in os.walk(path, topdown=False):
+                    for name in files:
+                        try:
+                            (Path(root) / name).unlink()
+                        except OSError:
+                            pass
+                    for name in dirs:
+                        try:
+                            (Path(root) / name).rmdir()
+                        except OSError:
+                            pass
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
+            if path.exists() or path.is_symlink():
+                detail = f"locked by running process ({exc.strerror or exc}); restart host then remove"
+                return {"action": "WARN", "path": str(path), "detail": detail}
+    return {"action": "DRY-RUN REMOVE" if dry_run else "REMOVE", "path": str(path), "detail": reason}
+
+
+def uninstall_global(
+    *,
+    dry_run: bool = False,
+    home_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    """Remove legacy loose global PromptPrism rules/skills, telemetry UI, and global plugin."""
+    home = (home_dir or Path.home()).resolve()
+    targets: tuple[tuple[Path, str], ...] = (
+        (home / ".gemini" / "config" / "rules" / "context-hygiene.md", "legacy loose global rule"),
+        (home / ".gemini" / "config" / "skills" / "baton", "legacy loose global baton skill"),
+        (home / ".gemini" / "antigravity" / "skills" / "baton", "legacy duplicate antigravity baton skill"),
+        (home / ".gemini" / "config" / "plugins" / "prism-telemetry-ui", "retired telemetry UI MCP plugin"),
+        (home / ".gemini" / "config" / "plugins" / "prompt-prism", "existing global prompt-prism plugin"),
+    )
+    return [_remove_path(p, dry_run=dry_run, reason=reason) for p, reason in targets]
+
+
+def install_global_plugin(
+    *,
+    dry_run: bool = False,
+    kit_root: Path = KIT_ROOT,
+    home_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    """Install unified PromptPrism v3 global Antigravity plugin into ~/.gemini/config/plugins/prompt-prism/."""
+    home = (home_dir or Path.home()).resolve()
+    plugin_root = home / ".gemini" / "config" / "plugins" / "prompt-prism"
+    actions: list[dict[str, str]] = []
+    # Remove loose legacy rules/skills and retired telemetry UI so zero duplicates remain.
+    for legacy, reason in (
+        (home / ".gemini" / "config" / "rules" / "context-hygiene.md", "superseded by plugin rule"),
+        (home / ".gemini" / "config" / "skills" / "baton", "superseded by plugin baton skill"),
+        (home / ".gemini" / "antigravity" / "skills" / "baton", "duplicate legacy baton skill"),
+        (home / ".gemini" / "config" / "plugins" / "prism-telemetry-ui", "retired telemetry UI plugin"),
+    ):
+        if legacy.exists() or legacy.is_symlink():
+            actions.append(_remove_path(legacy, dry_run=dry_run, reason=reason))
+
+    rule_src = kit_root / "agents" / "antigravity" / "rules" / "context-hygiene.md"
+    if rule_src.stat().st_size >= RULE_BYTE_LIMIT:
+        raise ValueError(f"Plugin rule {rule_src} exceeds {RULE_BYTE_LIMIT}-byte Antigravity limit")
+
+    for src_rel, dst_rel, is_exec in GLOBAL_PLUGIN_FILES:
+        actions.append(_sync_file(kit_root / src_rel, plugin_root / dst_rel, allow_overwrite=True, dry_run=dry_run, executable=is_exec))
+
+    # Check ~/.gemini/config/config.json to warn if prompt-prism was manually disabled.
+    cfg_path = home / ".gemini" / "config" / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            entry = (cfg.get("plugins") or {}).get("prompt-prism") if isinstance(cfg, dict) else None
+            if isinstance(entry, dict) and entry.get("enabled") is False:
+                actions.append({"action": "WARN", "path": str(cfg_path), "detail": "plugins.prompt-prism.enabled is false; enable in Antigravity"})
+        except (OSError, ValueError):
+            pass
+    return actions
+
+
+def clean_workspace_duplicates(target: Path, *, dry_run: bool = False) -> list[dict[str, str]]:
+    """Remove shadowed workspace v2.4 agents/skills/telemetry-UI while preserving scripts, rules, and custom plugins."""
+    target_abs = target.resolve()
+    candidates: tuple[tuple[Path, str], ...] = (
+        (target_abs / ".agents" / "agents" / "prompt-prism.md", "shadowed v2.4 workspace agent"),
+        (target_abs / ".agents" / "agents" / "scout-medic.md", "shadowed v2.4 workspace agent"),
+        (target_abs / ".agents" / "skills" / "baton", "shadowed workspace baton skill"),
+        (target_abs / ".agents" / "plugins" / "prism-telemetry-ui", "retired workspace telemetry UI plugin"),
+        (target_abs / ".agents" / "plugins" / "prompt-prism", "shadowed workspace prompt-prism plugin"),
+    )
+    actions = [_remove_path(p, dry_run=dry_run, reason=reason) for p, reason in candidates if p.exists() or p.is_symlink()]
+    if not actions:
+        actions.append({"action": "UNCHANGED", "path": str(target_abs / ".agents"), "detail": "no shadowed duplicates found"})
+    return actions
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="prism_init.py",
-        description="Install the PromptPrism v2 Antigravity workspace customization kit.",
+        description="Install PromptPrism v3 workspace tools or unified global Antigravity plugin.",
     )
     parser.add_argument(
         "--target",
-        required=True,
-        help="Target workspace directory to install PromptPrism v2 into.",
+        default=None,
+        help="Target workspace directory to install PromptPrism v3 tools into.",
+    )
+    parser.add_argument(
+        "--install-global-plugin",
+        action="store_true",
+        help="Install unified global Antigravity plugin into ~/.gemini/config/plugins/prompt-prism/ and prune legacy loose files.",
+    )
+    parser.add_argument(
+        "--uninstall-global",
+        action="store_true",
+        help="Remove global PromptPrism plugin, legacy loose rules/skills, and retired telemetry UI plugin.",
+    )
+    parser.add_argument(
+        "--clean-workspace-duplicates",
+        action="store_true",
+        help="Remove shadowed v2.4 workspace agents/skills/telemetry-UI while preserving scripts, rules, and custom plugins.",
     )
     parser.add_argument(
         "--install-global-rule",
         action="store_true",
-        help="Also install ~/.gemini/config/rules/context-hygiene.md (never touches ~/.gemini/AGENTS.md).",
-    )
-    parser.add_argument(
-        "--with-ui",
-        action="store_true",
-        help="Opt-in: install optional prism-telemetry-ui MCP App plugin into .agents/plugins/prism-telemetry-ui/.",
+        help="Install standalone ~/.gemini/config/rules/context-hygiene.md (prefer --install-global-plugin).",
     )
     parser.add_argument(
         "--with-hooks",
         action="store_true",
-        help="Opt-in: install PreToolUse guards for Claude Code, Cursor, and OpenCode (not executed by Antigravity/Codex).",
+        help="Opt-in: install PreToolUse guards for Claude Code, Cursor, and OpenCode.",
     )
     parser.add_argument(
         "--with-3d",
@@ -702,7 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force-scripts",
         action="store_true",
-        help="Overwrite existing scripts/repo_graph.py, scripts/bb_test.py, and scripts/prism_gain.py if they differ.",
+        help="Overwrite existing scripts/{repo_graph,bb_test,prism_gain,prism_gate,prism_packet}.py if they differ.",
     )
     parser.add_argument(
         "--init-agents",
@@ -720,33 +792,54 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if not args.target and not args.install_global_plugin and not args.uninstall_global:
+        parser.error("Provide --target <dir>, --install-global-plugin, or --uninstall-global.")
+
+    mode_banner = "[DRY-RUN] " if args.dry_run else ""
     try:
-        actions = install_workspace(
-            Path(args.target),
-            install_global_rule=args.install_global_rule,
-            with_ui=args.with_ui,
-            with_hooks=args.with_hooks,
-            with_3d=args.with_3d,
-            dry_run=args.dry_run,
-            force_scripts=args.force_scripts,
-            init_agents=args.init_agents,
-            migrate_solo=args.migrate_solo,
-        )
+        if args.uninstall_global:
+            actions = uninstall_global(dry_run=args.dry_run)
+            print(f"{mode_banner}PromptPrism v3 global uninstall")
+            for item in actions:
+                print(f"  [{item['action']:<14}] {item['path']} ({item['detail']})")
+
+        if args.install_global_plugin:
+            actions = install_global_plugin(dry_run=args.dry_run)
+            print(f"{mode_banner}PromptPrism v3 global Antigravity plugin install")
+            for item in actions:
+                print(f"  [{item['action']:<14}] {item['path']} ({item['detail']})")
+
+        if args.target:
+            target_path = Path(args.target)
+            if args.clean_workspace_duplicates:
+                dup_actions = clean_workspace_duplicates(target_path, dry_run=args.dry_run)
+                print(f"{mode_banner}PromptPrism v3 workspace duplicate cleanup -> {target_path.resolve()}")
+                for item in dup_actions:
+                    print(f"  [{item['action']:<14}] {item['path']} ({item['detail']})")
+            else:
+                actions = install_workspace(
+                    target_path,
+                    install_global_rule=args.install_global_rule,
+                    with_hooks=args.with_hooks,
+                    with_3d=args.with_3d,
+                    dry_run=args.dry_run,
+                    force_scripts=args.force_scripts,
+                    init_agents=args.init_agents,
+                    migrate_solo=args.migrate_solo,
+                )
+                print(f"{mode_banner}PromptPrism v3 workspace install -> {target_path.resolve()}")
+                for item in actions:
+                    print(f"  [{item['action']:<14}] {item['path']} ({item['detail']})")
+
+                target_agents = target_path.resolve() / "AGENTS.md"
+                if not target_agents.exists() and not args.init_agents:
+                    print(
+                        "  [TIP           ] No AGENTS.md found in target. Copy templates/AGENTS.template.md "
+                        "or pass --init-agents to scaffold a Sniper Spine."
+                    )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-
-    mode_banner = "[DRY-RUN] " if args.dry_run else ""
-    print(f"{mode_banner}PromptPrism v2 workspace install -> {Path(args.target).resolve()}")
-    for item in actions:
-        print(f"  [{item['action']:<14}] {item['path']} ({item['detail']})")
-
-    target_agents = Path(args.target).resolve() / "AGENTS.md"
-    if not target_agents.exists() and not args.init_agents:
-        print(
-            "  [TIP           ] No AGENTS.md found in target. Copy templates/AGENTS.template.md "
-            "or pass --init-agents to scaffold a Sniper Spine."
-        )
     return 0
 
 

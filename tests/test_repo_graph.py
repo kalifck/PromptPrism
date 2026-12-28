@@ -510,7 +510,7 @@ def test_flat_dir_sibling_and_sys_path_unique_stem_without_false_collisions(tmp_
         assert "1-Hop AST Consumers (0 files):" in out, f"Unexpected false edge on {non_caller_target}:\n{out}"
 
     cache = json.loads((tmp_path / ".blackbox" / "graph_cache.json").read_text(encoding="utf-8"))
-    assert cache["version"] == 3
+    assert cache["version"] == 4
     assert cache["files"]["tests/test_a.py"]["touches_sys_path"] is True
     assert cache["files"]["scripts/a.py"]["touches_sys_path"] is False
 

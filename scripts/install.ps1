@@ -75,7 +75,14 @@ function Install-PrismFile {
 
 if ($All -or $Antigravity) {
     Install-PrismFile "agents\antigravity\plugin.json" (Join-Path $DestRoot ".agents\plugins\prompt-prism\plugin.json")
-    Install-PrismFile "agents\antigravity\agents\prompt-prism.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\agents\prompt-prism.md")
+    Install-PrismFile "agents\antigravity\hooks.json" (Join-Path $DestRoot ".agents\plugins\prompt-prism\hooks.json")
+    Install-PrismFile "templates\hooks\prism_guard.py" (Join-Path $DestRoot ".agents\plugins\prompt-prism\hooks\prism_guard.py")
+    Install-PrismFile "agents\antigravity\rules\context-hygiene.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\rules\context-hygiene.md")
+    Install-PrismFile "agents\antigravity\agents\arch-watchdog.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\agents\arch-watchdog.md")
+    Install-PrismFile "agents\antigravity\agents\diff-falsifier.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\agents\diff-falsifier.md")
+    Install-PrismFile "agents\antigravity\skills\baton\SKILL.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\skills\baton\SKILL.md")
+    Install-PrismFile "agents\antigravity\skills\baton\resources\BATON.template.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\skills\baton\resources\BATON.template.md")
+    Install-PrismFile "agents\antigravity\skills\prism-loop\SKILL.md" (Join-Path $DestRoot ".agents\plugins\prompt-prism\skills\prism-loop\SKILL.md")
 }
 
 if ($All -or $Claude) {
@@ -91,7 +98,6 @@ if ($OpenCodeGlobal) {
     Install-PrismFile "agents\opencode\prism.md" (Join-Path $HOME ".config\opencode\agents\prism.md")
     Install-PrismFile "agents\opencode\scout-medic.md" (Join-Path $HOME ".config\opencode\agents\scout-medic.md")
     Install-PrismFile "agents\antigravity\skills\baton\SKILL.md" (Join-Path $HOME ".config\opencode\skills\baton\SKILL.md")
-    Install-PrismFile "plugins\prism-telemetry-ui\ui\dashboard.html" (Join-Path $HOME ".config\opencode\plugins\prism-dashboard.html")
 }
 
 if ($Cursor) {

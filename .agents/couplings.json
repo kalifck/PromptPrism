@@ -24,27 +24,6 @@
           ]
         }
       ]
-    },
-    {
-      "source": "scripts/prism_gain.py",
-      "target": "plugins/prism-telemetry-ui/server.py",
-      "kind": "json_cli",
-      "contract": "prism_gain.py --json / --markdown telemetry payload keys",
-      "bidirectional": true
-    },
-    {
-      "source": "plugins/prism-telemetry-ui/server.py",
-      "target": "plugins/prism-telemetry-ui/ui_src/app.js",
-      "kind": "mcp_structured_content",
-      "contract": "structuredContent.metrics keys rendered in telemetry UI",
-      "bidirectional": true
-    },
-    {
-      "source": "plugins/prism-telemetry-ui/ui_src/app.js",
-      "target": "plugins/prism-telemetry-ui/ui/dashboard.html",
-      "kind": "esbuild_bundle",
-      "contract": "build.mjs single-file CSP bundle",
-      "bidirectional": false
     }
   ]
 }

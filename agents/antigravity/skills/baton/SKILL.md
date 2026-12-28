@@ -14,7 +14,7 @@ Use this procedure to checkpoint active session state into `.blackbox/BATON.md` 
 
 1. **Read Current Baton:**
    - Read `.blackbox/BATON.md` if it exists.
-   - If missing, initialize from `templates/BATON.template.md` (or create the standard structure with an empty `<!-- @HITL_OVERRIDE:START -->` ... `<!-- @HITL_OVERRIDE:END -->` block).
+   - If missing, initialize from [BATON.template.md](./resources/BATON.template.md) (or create the standard structure with an empty `<!-- @HITL_OVERRIDE:START -->` ... `<!-- @HITL_OVERRIDE:END -->` block).
 2. **Freeze `@HITL_OVERRIDE` (STRICTLY READ-ONLY FOR AGENTS):**
    - Extract everything inside `<!-- @HITL_OVERRIDE:START -->` and `<!-- @HITL_OVERRIDE:END -->` (or the `## @HITL_OVERRIDE` section).
    - **NEVER** edit, rephrase, summarize, or remove any human text inside `@HITL_OVERRIDE`. Preserve it byte-for-byte in the written file.

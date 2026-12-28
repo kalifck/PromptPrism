@@ -54,13 +54,16 @@ def test_non_destructive_preserves_existing_agents_and_founder_dna(tmp_path: Pat
     assert (target / "AGENTS.md").read_text(encoding="utf-8") == existing_agents
     assert (target / ".agents" / "founder_dna.md").read_text(encoding="utf-8") == existing_dna
 
-    # Deterministic kit files installed
-    assert (target / ".agents" / "agents" / "prompt-prism.md").is_file()
-    assert (target / ".agents" / "agents" / "scout-medic.md").is_file()
+    # Deterministic v3 kit files installed
+    assert (target / ".agents" / "agents" / "arch-watchdog.md").is_file()
+    assert (target / ".agents" / "agents" / "diff-falsifier.md").is_file()
     assert (target / ".agents" / "skills" / "baton" / "SKILL.md").is_file()
+    assert (target / ".agents" / "skills" / "prism-loop" / "SKILL.md").is_file()
     assert (target / "scripts" / "repo_graph.py").is_file()
     assert (target / "scripts" / "bb_test.py").is_file()
     assert (target / "scripts" / "prism_gain.py").is_file()
+    assert (target / "scripts" / "prism_gate.py").is_file()
+    assert (target / "scripts" / "prism_packet.py").is_file()
 
     # Missing scaffolds created
     assert (target / ".agents" / "couplings.json").is_file()
@@ -110,37 +113,105 @@ def test_install_global_rule_never_touches_global_agents_md(tmp_path: Path) -> N
     assert global_agents.read_text(encoding="utf-8") == sentinel
 
 
-def test_with_ui_is_strictly_opt_in(tmp_path: Path) -> None:
+def test_install_creates_zero_mcp_plugin_files(tmp_path: Path) -> None:
     cli_only = tmp_path / "cli_only_repo"
     prism_init.install_workspace(cli_only)
-    # Default install creates zero MCP plugin files (0 MCP schema tokens)
     assert not (cli_only / ".agents" / "plugins" / "prism-telemetry-ui").exists()
 
-    # --with-ui --dry-run writes nothing
-    ui_dry = tmp_path / "ui_dry_repo"
-    prism_init.install_workspace(ui_dry, with_ui=True, dry_run=True)
-    assert not ui_dry.exists()
 
-    # --with-ui installs the complete MCP App plugin bundle
-    ui_repo = tmp_path / "ui_repo"
-    prism_init.install_workspace(ui_repo, with_ui=True)
-    plugin_dst = ui_repo / ".agents" / "plugins" / "prism-telemetry-ui"
-    assert (plugin_dst / "plugin.json").is_file()
-    assert (plugin_dst / "mcp_config.json").is_file()
-    assert (plugin_dst / "server.py").is_file()
-    assert (plugin_dst / "ui" / "dashboard.html").is_file()
+def test_global_plugin_install_uninstall_and_workspace_dedup(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    # Seed legacy loose files & retired telemetry UI
+    for rel in (
+        ".gemini/config/rules/context-hygiene.md",
+        ".gemini/config/skills/baton/SKILL.md",
+        ".gemini/antigravity/skills/baton/SKILL.md",
+        ".gemini/config/plugins/prism-telemetry-ui/plugin.json",
+    ):
+        p = fake_home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("legacy\n", encoding="utf-8")
 
-    # Verify installed server.py executes cleanly against the installed workspace
-    proc = subprocess.run(
-        [sys.executable, str(plugin_dst / "server.py"), "--workspace-root", str(ui_repo)],
-        input='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_prism_telemetry","arguments":{}}}\n',
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert '"Hard Measured Runway' in proc.stdout or "Hard Measured Runway" in proc.stdout
+    prism_init.install_global_plugin(home_dir=fake_home)
+    proot = fake_home / ".gemini" / "config" / "plugins" / "prompt-prism"
+    assert (proot / "plugin.json").is_file()
+    assert (proot / "hooks.json").is_file()
+    assert (proot / "hooks" / "prism_guard.py").is_file()
+    assert (proot / "rules" / "context-hygiene.md").is_file()
+    assert (proot / "agents" / "arch-watchdog.md").is_file()
+    assert (proot / "agents" / "diff-falsifier.md").is_file()
+    assert (proot / "skills" / "prism-loop" / "SKILL.md").is_file()
+    assert (proot / "skills" / "baton" / "resources" / "BATON.template.md").is_file()
+    # Legacy loose files & telemetry UI cleaned up
+    assert not (fake_home / ".gemini" / "config" / "rules" / "context-hygiene.md").exists()
+    assert not (fake_home / ".gemini" / "config" / "skills" / "baton").exists()
+    assert not (fake_home / ".gemini" / "antigravity" / "skills" / "baton").exists()
+    assert not (fake_home / ".gemini" / "config" / "plugins" / "prism-telemetry-ui").exists()
+
+    # Uninstall removes unified global plugin cleanly
+    prism_init.uninstall_global(home_dir=fake_home)
+    assert not proot.exists()
+
+    # --clean-workspace-duplicates removes v2.4 shadows but preserves custom plugins/rules/scripts
+    ws = tmp_path / "ws"
+    for rel in (
+        ".agents/agents/prompt-prism.md",
+        ".agents/agents/scout-medic.md",
+        ".agents/skills/baton/SKILL.md",
+        ".agents/plugins/prism-telemetry-ui/plugin.json",
+        ".agents/plugins/slicercraft-team/plugin.json",
+        ".agents/rules/slicer-core-physics.md",
+        ".agents/couplings.json",
+        "scripts/bb_test.py",
+    ):
+        p = ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x\n", encoding="utf-8")
+
+    prism_init.clean_workspace_duplicates(ws)
+    assert not (ws / ".agents" / "agents" / "prompt-prism.md").exists()
+    assert not (ws / ".agents" / "agents" / "scout-medic.md").exists()
+    assert not (ws / ".agents" / "skills" / "baton").exists()
+    assert not (ws / ".agents" / "plugins" / "prism-telemetry-ui").exists()
+    assert (ws / ".agents" / "plugins" / "slicercraft-team" / "plugin.json").is_file()
+    assert (ws / ".agents" / "rules" / "slicer-core-physics.md").is_file()
+    assert (ws / ".agents" / "couplings.json").is_file()
+    assert (ws / "scripts" / "bb_test.py").is_file()
+
+
+def test_install_global_plugin_continues_when_legacy_dir_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    locked_dir = fake_home / ".gemini" / "config" / "plugins" / "prism-telemetry-ui"
+    locked_dir.mkdir(parents=True)
+    (locked_dir / "plugin.json").write_text('{"name":"prism-telemetry-ui"}\n', encoding="utf-8")
+
+    real_rmtree = shutil.rmtree
+    real_rmdir = Path.rmdir
+
+    def fake_rmtree(path: Path | str) -> None:
+        if Path(path) == locked_dir:
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        real_rmtree(path)
+
+    def fake_rmdir(self: Path) -> None:
+        if self == locked_dir:
+            raise PermissionError(13, "The process cannot access the file", str(self))
+        real_rmdir(self)
+
+    monkeypatch.setattr(shutil, "rmtree", fake_rmtree)
+    monkeypatch.setattr(Path, "rmdir", fake_rmdir)
+
+    actions = prism_init.install_global_plugin(home_dir=fake_home)
+    proot = fake_home / ".gemini" / "config" / "plugins" / "prompt-prism"
+    # Unlocked child files inside the locked legacy dir were still removed
+    assert not (locked_dir / "plugin.json").exists()
+    # Warning emitted instead of aborting, and the unified plugin installed completely
+    assert any(a["action"] == "WARN" and "prism-telemetry-ui" in a["path"] for a in actions)
+    assert (proot / "plugin.json").is_file()
+    assert (proot / "hooks.json").is_file()
+    assert (proot / "hooks" / "prism_guard.py").is_file()
 
 
 def _clean_guard_env(extra: dict[str, str] | None = None) -> dict[str, str]:

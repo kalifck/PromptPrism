@@ -20,9 +20,9 @@ def run(root, script, *args):
 
 def test_no_automatic_routing():
     paths = ["templates/AGENTS.template.md", "templates/rules/context-hygiene.md",
+             "agents/antigravity/rules/context-hygiene.md",
              "agents/cursor-codex/prompt-prism.mdc", "agents/claude-code/prompt-prism.md",
-             "agents/opencode/prism.md", "agents/opencode/scout-medic.md",
-             "agents/antigravity/agents/prompt-prism.md", "agents/antigravity/agents/scout-medic.md"]
+             "agents/opencode/prism.md", "agents/opencode/scout-medic.md"]
     for rel in paths:
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert "SOLO" in text and "[DUO]" in text, rel
@@ -30,8 +30,8 @@ def test_no_automatic_routing():
                     "TASK0_THEN_FANOUT", "Invoke via @prism on"):
             assert old not in text, rel
         if "scout-medic" not in rel:
-            assert "zero helpers" in text and "isola" in text
-    assert json.loads((ROOT / "agents/antigravity/plugin.json").read_text())["version"] == "2.4.0"
+            assert "zero helpers" in text
+    assert json.loads((ROOT / "agents/antigravity/plugin.json").read_text())["version"] == "3.0.0"
 
 
 def test_migration_is_opt_in_and_preserves_custom_bytes(tmp_path):

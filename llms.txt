@@ -1,12 +1,11 @@
-# PromptPrism v2.4
+# PromptPrism v3
 
-A local Python toolkit for scoped repository context, tests and session handoffs.
+A local zero-dependency Python toolkit for deterministic code quality gates, data-shape repository context, silent-pass testing, and opt-in asymmetric review (`prism-loop`).
 
-- SOLO by default. Zero helpers for all task sizes, failures and reviews. Handle [SNIPER], [COOK] and [REDTEAM] inline.
-- Only an explicit user request such as [DUO] permits a single isolated read-only helper per task. Never inherit history, delegate again or spawn replacements. Stay solo if isolation is unavailable or the user forbids delegation.
-- Read applicable project rules once. Preserve @HITL_OVERRIDE and use /baton before compaction.
-- Use python scripts/repo_graph.py --context file::symbol or --slice file::start-end. Narrow truncated ranges.
-- Use python scripts/bb_test.py --changed for impacted Python tests and run the project gate before release.
-- Install with python prism_init.py --target PATH --init-agents. Preview upgrades with --migrate-solo --force-scripts --dry-run.
+- SOLO by default on Tier 0 (`FAST_PATH`, zero helpers). Opt into Tier 1 (`[WATCHDOG]`) or Tier 2 (`[PRISM-LOOP]`) — or workspace `loop_policy: auto_gated` — for isolated read-only `arch-watchdog` and single-pass proof-gated `diff-falsifier`.
+- Ground once via `python scripts/repo_graph.py --context file::symbol`, `--slice file::start-end`, or `--skeleton file`.
+- Run `python scripts/prism_gate.py --check --analyzers`, `python scripts/bb_test.py --changed`, and `python scripts/repo_graph.py --verify-couplings --check-refs`.
+- Install global Antigravity plugin: `python prism_init.py --install-global-plugin`.
+- Install workspace tools: `python prism_init.py --target PATH --init-agents`. Clean shadowed duplicates with `--clean-workspace-duplicates`.
 - [Workflow](docs/PROTOCOL.md)
 - [Installation and metrics](README.md)

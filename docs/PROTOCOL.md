@@ -1,26 +1,33 @@
-# PromptPrism v2.4 workflow
+# PromptPrism v3 (`prism-loop`) workflow
 
-## Work in one conversation
+## Tier 0 — SOLO by default (zero helpers)
 
-SOLO is the default at every scale. The main assistant plans, implements, verifies and reviews. Use `[SNIPER]` for a local fix, `[COOK]` for a sequence of related changes and `[REDTEAM]` for inline critique. Neither the size of the task nor a failing test changes the helper budget.
+SOLO is the default on routine edits (`TIER0_FAST_PATH`). The main assistant plans, implements, runs deterministic checks and reviews inline. Use `[SNIPER]` for a local fix, `[COOK]` for sequential changes and `[REDTEAM]` for inline critique.
 
-1. Ground once in applicable `AGENTS.md` constraints, relevant `.agents/founder_dna.md` preferences and the active objective in `.blackbox/BATON.md`. Respect `@HITL_OVERRIDE`. Reuse verified facts until their inputs change.
-2. Locate the owner. Use `--context file::symbol` for a summary of callers, tests, contracts and numbered source. Omit the symbol for an outline. Use `--slice file::start-end` for missing lines. Python accepts qualified names. JS/TS detection is best effort. Use numbered ranges for ambiguous matches.
-3. For shared interfaces, establish the contract and regression check first. Review couplings and affected consumers. Work through related changes sequentially. `--lock-check` identifies overlapping edits and never authorizes delegation.
-4. Use `python scripts/bb_test.py --changed` for impacted Python tests. A chained configured command runs separately via `python scripts/bb_test.py`. Run the project gate for release, including non-Python checks. Zero selected tests gives no coverage. Use `python scripts/repo_graph.py --verify-couplings` for wire changes.
-5. Inspect one failure with `python scripts/bb_test.py --show 1 --max-lines 24`. Check the scoped diff and challenge one assumption. Report any unverified behavior. Before compaction, run `/baton` with decisions, changed symbols, failed attempts and the next check. Keep transcripts out of the baton.
+1. Ground once in applicable `AGENTS.md` constraints, relevant `.agents/founder_dna.md` preferences and `.blackbox/BATON.md`. Respect `@HITL_OVERRIDE`. Reuse verified facts until inputs change.
+2. Locate the owner with bounded packets:
+   ```sh
+   python scripts/repo_graph.py --context src/model.py::Model.render
+   python scripts/repo_graph.py --slice src/model.py::20-48
+   python scripts/repo_graph.py --skeleton src/model.py web/view.js --max-bytes 4800
+   python scripts/repo_graph.py --impact src/model.py --json
+   ```
+3. Run the deterministic 0-token gate + impacted tests:
+   ```sh
+   python scripts/prism_gate.py --check --analyzers <touched_files...>
+   python scripts/bb_test.py --changed
+   python scripts/repo_graph.py --verify-couplings --check-refs
+   ```
+4. Inspect failures with `python scripts/bb_test.py --show 1 --max-lines 24`. Run `/baton` before `/compact`.
 
-## Limit source output
+## Tier 1 & Tier 2 — Opt-in Asymmetric Review Loop (`prism-loop`)
 
-```sh
-python scripts/repo_graph.py --context src/model.py::Model.render
-python scripts/repo_graph.py --slice src/model.py::20-48
-python scripts/repo_graph.py --impact src/model.py --max-bytes 1400
-python scripts/repo_graph.py --outline src/model.py --max-bytes 1600
-```
+Only explicit user tags (`[DUO]`, `[WATCHDOG]`, `[PRISM-LOOP]`) or workspace `loop_policy: auto_gated` invoke read-only subagents. Neither agent has shell/write tools (`inheritMcp: false`, no history inheritance, no nesting).
 
-Context defaults to 4,800 UTF-8 bytes and slices to 3,200. Override with `--max-bytes` from 512 to 65,536. If truncated, request the missing range. Counts cover tool output only.
-
-## Optional helper
-
-Only an explicit user request such as `[DUO]` permits one read-only helper per task. A ban on delegation takes priority. Without fresh isolated context, stay solo. Send the goal, necessary constraints, selected lines or diff and one question. Exclude full history, logs and repository dumps. Request a short finding with a location, consequence and check. No nesting, replacement, automatic retries or additional reviewers. Record one successful launch with `python scripts/prism_gain.py --record-helper` when tracking usage. Continue inline.
+1. **Pre-Flight Route & Stage-0 Packet (0 LLM tokens):**
+   ```sh
+   python scripts/prism_packet.py --route --phase pre <target_files...>
+   python scripts/prism_packet.py --packet <target_files...> --max-bytes 12000
+   ```
+2. **Tier 1 (`arch-watchdog`):** Receives ONLY the goal + deterministic Stage-0 packet; outputs a `<= 350`-token `<ARCH_CONTRACT>` with machine-checkable `SCOPE:`, `LEAP_CHECK`, `INVARIANTS`, `PROOF_COMMANDS`, and `CONTRACT_AMEND` rules.
+3. **Tier 2 (`diff-falsifier`, post-gate ONLY):** After `prism_gate` and `bb_test` pass, run `python scripts/bb_test.py --kind diff <files>` + `python scripts/prism_packet.py --callsites <files>`. Invoke `diff-falsifier` ONCE (`<= 200` tok output). Every `REJECT` requires either a verified `caller:line -> callee:line` contract mismatch or a `<= 10`-line failing repro executed via `bb_test.py`. Max 1 falsification round — zero ping-pong.
