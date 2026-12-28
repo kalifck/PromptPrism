@@ -46,11 +46,12 @@
 
 ## 5. PromptPrism v3 workflow
 
-**Fix the cause everywhere, not only where it was reported.** The place someone names is an example, unless they limit the scope.
+**Done means the whole request works, not that the checks are green.**
 
-1. **Before editing**, say the cause in one sentence. Search the whole project for the code that causes it (the call or pattern, not the name of the reported feature).
-2. **Fix every place with the same problem** in the same change. If one should stay as it is, or fixing it is risky, name it in your answer.
-3. **Before finishing**, run `python scripts/bb_test.py --changed` and `python scripts/prism_gate.py --check`. PASS covers only what you changed. Open every `SAME_CODE` line: it is untouched code that matches what you replaced.
+1. **Before editing, list what must be true at the end:** what was asked, what must keep working, and what the person would expect without saying it.
+2. **Look before you choose where to edit.** Find what causes or controls the behavior, and everything that depends on it or does the same thing: callers, other screens, saved data, settings, docs. Search; do not guess.
+3. **Do all of it.** If you leave something out because it is risky or was not asked for, say so.
+4. **Before finishing, try to prove yourself wrong.** Go through the list from step 1 and try a case you have not tried yet. Then run `python scripts/bb_test.py --changed` and `python scripts/prism_gate.py --check`, and read every warning. PASS means no known problem in what you changed. It cannot see what you forgot.
 
 - SOLO by default (Tier 0): no helpers. Only an explicit user request (`[DUO]`, `[WATCHDOG]`, `[PRISM-LOOP]`) or workspace `loop_policy: auto_gated` starts read-only `arch-watchdog` or `diff-falsifier`. A no-agent request always wins.
 - Preserve `@HITL_OVERRIDE`. Run `/baton` before `/compact`. Leave visual checks to people unless requested.
