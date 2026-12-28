@@ -1,8 +1,11 @@
 # The PromptPrism Thesis: Intent vs. Grounding & Context Quarantine
 
-Why put a strictly **read-only** agent in front of your coding orchestrator instead of *"just writing clearer prompts"*?
+PromptPrism has two parts:
 
-Because **good software engineering requires two completely different kinds of information**, and humans and LLMs have opposite strengths on each axis.
+1. **Deterministic checks (default).** The main agent works alone and local Python tools check its work. No model is involved.
+2. **Read-only helpers (opt-in).** On request, one isolated agent grounds a plan or attacks a diff.
+
+This document explains why the second part exists. The benefits below are **hypotheses**. They have not been tested with and without PromptPrism, so treat them as reasons to try it, not as results.
 
 ---
 
@@ -12,38 +15,33 @@ Most prompting advice conflates two separate problems:
 
 | Axis | What It Covers | Who Excels At It |
 |---|---|---|
-| **Axis A — Human Intent** *(WHAT & WHY)* | Product taste, user priorities, trade-offs, aesthetic bar, business ROI (*"no new dependencies"*, *"keep 60 FPS"*, *"cut the cluttered tab"*) | **100% Human.** No model can mind-read your goals or taste. |
-| **Axis B — Repo Grounding** *(WHERE & WHAT BREAKS)* | Exact file paths, line-level coupling traps, LOC budgets, schema/DOM wire contracts, load-order/TDZ pitfalls, disjoint file locks for parallel workers | **100% Read-Only Frontier Agent.** |
+| **Axis A — Human Intent** *(WHAT & WHY)* | Product taste, user priorities, trade-offs, aesthetic bar, business ROI (*"no new dependencies"*, *"keep 60 FPS"*, *"cut the cluttered tab"*) | **Human.** No model can read your goals or taste from the code. |
+| **Axis B — Repo Grounding** *(WHERE & WHAT BREAKS)* | Exact file paths, line-level coupling traps, LOC budgets, schema/DOM wire contracts, load-order/TDZ pitfalls, disjoint file locks for parallel workers | **Tools first**, then a read-only agent. |
 
 It is not that a senior engineer *physically cannot* find hidden cross-file bugs by hand — it is that **no human can audit a 20,000+ line moving codebase in 15 seconds before typing a prompt**.
 
-Writing a PromptPrism-grade prompt manually forces a human to spend 20–40 minutes grepping files just to phrase an instruction. PromptPrism decouples the two:
-- **You** supply 5 seconds of raw intent (plus a permanent `<= 15`-line `.agents/founder_dna.md` taste cartridge).
-- **PromptPrism** spends 15 seconds grounding that intent against live files before a single line of code is written.
+PromptPrism separates the two:
+- **You** supply the intent, plus a permanent `<= 15`-line `.agents/founder_dna.md` for lasting preferences.
+- **The tools** look up callers, contracts and constraints in the live files.
 
 ---
 
-## 2. Context Window Quarantine (Why the Orchestrator Stays Sharp)
+## 2. Context Window Quarantine (opt-in)
 
-In long agentic coding sessions, the silent killer is **exploration pollution**:
+Exploration costs context: files read while searching stay in the conversation and are sent again on later turns. An isolated helper can do that reading and return a short answer.
 
-1. **Without Context Quarantine:** Your main Orchestrator greps 30 files, reads 10 full modules, checks git logs, and chases 3 dead ends before editing anything. That dumps **30k–80k tokens of dead exploration noise** straight into its working memory — which then gets **re-billed on every single subsequent tool call** (20 turns × 40k dead tokens = 800k wasted context tokens) and accelerates context rot and premature compaction.
-2. **With PromptPrism (Read-Only Subagent Isolation):** PromptPrism absorbs **100% of the messy file-hunting inside its own isolated read-only context window** and returns only a **`< 600`-token `<PRISM_DIRECTIVE>`** (~25 lines of verified paths, invariants, file locks, and goals).
-
-The Orchestrator receives a clean, concrete blueprint with zero dead reads and jumps **straight into surgical execution** — staying sharp across much longer sessions. And because you keep **one warm PromptPrism instance per session** (idle = `0` tokens), Turn 2+ audits reuse its already-warm mental map via tiny deltas.
+Isolation has a price too. The helper starts cold, must re-read what the main agent already knows, and can drop a detail that matters. For most tasks the bounded lookups in `repo_graph.py` are cheaper than a second agent. That is why **SOLO is the default** and helpers run only when you ask.
 
 ---
 
-## 3. The 4-Tier ROI Curve (Where the Jump Actually Happens)
+## 3. Where grounding should help most
 
-Not every prompt benefits equally. PromptPrism follows a clear **diminishing-returns curve**:
-
-| Human Input Tier | Direct to Coding Agent | Via PromptPrism | Net Gain |
-|---|---|---|---|
-| **1. Zero Intent** (*"make it better"*) | Guesses both goals and code → high drift | Refuses to guess; asks 1 sharp clarifying question | **Prevents wrong builds** |
-| **2. Casual Goal / "Messy Prompt"** (*"add dark mode, fast search, crisp PDF export, kill the 5k scroll lag"*) | Band-aid fixes, missed CSS overrides, bloated deps, 3–6 retry loops | Audits real files, catches traps before Line 1, fires `10× Leap Check` → ships Attempt 1 | **Maximum Jump (5×–10×)** |
-| **3. Structured Senior Spec** *(clear requirements, no manual file audit)* | Usually decent, but hits stale assumptions, wire drift, or worker collisions | Saves 30 min of manual grepping, locks exact contracts & disjoint file scopes | **Strong (2×–3×)** |
-| **4. Exhaustive Line-by-Line Spec** *(human already audited every file)* | Already near-optimal | Marginal edge-case catch only — human already did the machine work | **Diminishing returns** |
+| Your input | Expected benefit of grounding |
+|---|---|
+| **No intent** (*"make it better"*) | Asks one question instead of guessing. |
+| **Casual goal** (*"add dark mode, fast search"*) | Probably the largest: the repo holds constraints you did not mention. |
+| **Structured spec** | Moderate: catches stale assumptions and contract drift. |
+| **Line-by-line spec** | Small: you already did the work. |
 
 ### The Crucial Twist: Constraints Scale, Micromanagement Doesn't
 - Adding **implementation micromanagement** upfront hits diminishing returns fast — and can actually *block* a `10× Leap` if you prescribe a suboptimal workaround.
@@ -56,7 +54,7 @@ Not every prompt benefits equally. PromptPrism follows a clear **diminishing-ret
 PromptPrism's effectiveness scales with the reasoning quality of the model running the read-only gate — which creates a powerful **cost asymmetry**:
 
 - **Best reasoning model at the read-only gate:** Spends a small number of output tokens (~25-line `<PRISM_DIRECTIVE>`) where deep cross-file reasoning actually prevents catastrophic mistakes.
-- **Fast/cheaper models on execution workers:** Once grounded with exact file locks, exact wire contracts, and pre-flight bug warnings, faster workers reliably pass on Attempt 1.
+- **Fast/cheaper models on execution workers:** Once grounded with exact file locks, exact wire contracts, and pre-flight bug warnings, faster workers should need fewer retries.
 - **100% Plain English + Real Code Identifiers:** PromptPrism deliberately avoids invented "token-saving" compression syntaxes or custom shorthand notations that models misparse at scale. It optimizes for **total effective cost per passing build** (input + output + reasoning + retries + human review), not raw prompt byte count.
 
 ---
@@ -74,7 +72,7 @@ PromptPrism therefore splits verification along the same **Two-Axis Split**:
 
 ## 6. When NOT to Use PromptPrism
 
-Credible tools know their boundaries. PromptPrism's **3-Gate Auto-Bypass Router** explicitly skips invocation (`0` extra tokens) when:
+Credible tools know their boundaries. Skip the helpers (the deterministic checks still apply) when:
 
 - The task is a clear **1–2 file tweak** (typo, copy edit, obvious single-function fix).
 - You already inspected the exact lines and know the exact 3-line diff.

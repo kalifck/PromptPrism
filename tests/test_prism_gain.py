@@ -328,7 +328,7 @@ def test_markdown_json_roots_rollup_and_reset(tmp_path: Path) -> None:
     assert "img.shields.io/badge/Hard%20Runway%20Preserved-" in md
     assert "img.shields.io/badge/Deep%20Recall%20Rate-N%2FA-" in md
     assert "| **Hard Measured Runway** |" in md
-    assert "| **Estimated Effective Runway** |" in md
+    assert "| **Unproven AST Estimate** |" in md
     assert "test_a.py" not in md
     assert "test_b.py" not in md
 

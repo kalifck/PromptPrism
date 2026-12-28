@@ -9,12 +9,14 @@ stdout contract:
 - Non-test exit code 0 -> strictly 1 line: `PASS [<kind> | <summary> | <elapsed>s]`
 - `--kind 3d` without --cmd/profile runs `python scripts/bb_3d.py --check [args...]`
   (wire: `<file>:<line>: [<CODE>] <msg>`; exit 2 if scripts/bb_3d.py is missing).
+- Nothing proven (all tests skipped, exit code hidden by a pipe, no test mapped) -> exit 3:
+  `UNVERIFIED [<reason> | <elapsed>s]`. This is never a pass.
 - Non-zero exit -> strictly <= 3 lines (+ optional <= 12-line Strike-2 auto-slice on
   consecutive un-recalled identical failure within 30 minutes):
     NO PASS [<failed_count> failed | <elapsed>s]              (test)
     NO PASS [<kind> | <failed_count> failed | <elapsed>s]     (typecheck|lint|build|cmd)
     First fail: <id> -> <1-line error> (@ <file>:<line>)
-    Slice: python scripts/bb_test.py --show 1 --max-lines 40
+    Slice: python scripts/bb_test.py --show 1 --max-lines 40 --run <id>
 - `--kind diff` -> emits normal source diffs under byte cap and collapses lockfiles,
   snapshots, minified/bundled artifacts, over-cap files, and >2,000-char-line files into
   1-line `[COLLAPSED #<idx>] ... -> Slice: python scripts/bb_test.py --show <idx> --max-lines 40`.
@@ -24,6 +26,7 @@ stdout contract:
 from __future__ import annotations
 
 import json
+import locale
 import os
 from pathlib import Path
 import re
@@ -34,6 +37,8 @@ import time
 from typing import Any
 
 DEFAULT_MAX_LINES = 40
+EXIT_UNVERIFIED = 3
+MAX_KEPT_RUNS = 20
 ADAPTIVE_MAX_SLICE_LINES = 80
 DEFAULT_DIFF_CAP_BYTES = 12_000
 DEFAULT_DIFF_MAX_LINE_CHARS = 2_000
@@ -92,6 +97,8 @@ RE_SUMMARY_FAIL = re.compile(
 RE_PYTEST_STATS = re.compile(
     r"=+\s+((?:\d+\s+(?:failed|passed|skipped|xfailed|xpassed|error|errors|deselected|warnings?)(?:,\s*)?)+)\s+in\s+[0-9.]+s"
 )
+# Footer in both the normal (`=== 1 failed in 0.1s ===`) and the `-q` (`1 failed in 0.1s`) form.
+RE_PYTEST_FOOTER = re.compile(r"^(?:=+ )?(\d+ (?:failed|passed|skipped|xfailed|xpassed|errors?|deselected|warnings?)\b.*) in [0-9.]+s\b", re.MULTILINE)
 RE_FILE_LINE_PYTEST = re.compile(r"^([^\s:][^:\n]*\.py):(\d+):(?:\s*(.*))?$")
 RE_FILE_LINE_TB = re.compile(r'File "([^"]+)", line (\d+)')
 RE_DIAG_COLON = re.compile(
@@ -869,6 +876,60 @@ def _read_previous_fail(fail_path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _footer_counts(output: str) -> dict[str, int]:
+    """Return the last pytest footer as {"passed": 3, "failed": 1}, or {} when there is none."""
+    footers = RE_PYTEST_FOOTER.findall(strip_ansi(output))
+    if not footers:
+        return {}
+    return {word.rstrip("s"): int(n) for n, word in re.findall(r"(\d+) ([a-z]+)", footers[-1])}
+
+
+RE_RUNS_PYTEST = re.compile(r"(?:^|[;&|]\s*|-m\s+|\brun\s+)(?:\S*[\\/])?pytest(?:\.exe)?(?=\s|$)")
+
+
+def _hides_exit_code(cmd: str | list[str]) -> bool:
+    """True when a shell command can exit 0 although its test runner failed (`|`, `||`, `;`)."""
+    if not isinstance(cmd, str):
+        return False
+    unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", cmd)
+    return "|" in unquoted or ";" in unquoted
+
+
+def _why_unverified(kind: str, cmd: str | list[str], counts: dict[str, int]) -> str:
+    """Explain why an exit code of 0 proves nothing, or return an empty string when it does."""
+    if counts and not counts.get("passed") and not counts.get("xpassed"):
+        return "no test passed: " + ", ".join(f"{n} {word}" for word, n in counts.items())
+    if kind != "diff" and not counts and _hides_exit_code(cmd):
+        return "a pipe, || or ; hides the exit code; run the command directly"
+    line = cmd if isinstance(cmd, str) else " ".join(cmd)
+    if kind in ("test", "cmd") and not counts and RE_RUNS_PYTEST.search(line) and not re.search(r"\s(?:-h|--help|--version)\b", line):
+        return "pytest printed no result line; it ran nothing, was cut short, or -qq hid it"
+    return ""
+
+
+def _decode(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode(locale.getpreferredencoding(False), errors="replace")
+    return text.replace("\r\n", "\n")
+
+
+def _save_run(blackbox_dir: Path, payload: dict[str, Any]) -> str:
+    """Write latest_fail.json, and keep failing runs separately so parallel runs cannot erase them."""
+    text = json.dumps(payload, indent=2)
+    (blackbox_dir / "latest_fail.json").write_text(text, encoding="utf-8", newline="\n")
+    if not payload["failures"]:
+        return ""
+    run_id = f"{time.time_ns() // 1_000_000:x}-{os.getpid():x}"
+    runs = blackbox_dir / "runs"
+    runs.mkdir(exist_ok=True)
+    (runs / f"{run_id}.json").write_text(text, encoding="utf-8", newline="\n")
+    for old in sorted(runs.glob("*.json"))[:-MAX_KEPT_RUNS]:
+        old.unlink(missing_ok=True)
+    return run_id
+
+
 def _should_trigger_strike2(
     prev: dict[str, Any] | None,
     *,
@@ -941,7 +1002,7 @@ def _git_changed_files(root: Path, *, base_ref: str | None = None) -> list[str]:
         )
         if st.returncode:
             raise ValueError("cannot determine changed files from git status")
-        changed.update(line[3:] for line in st.stdout.split("\0") if len(line) > 3)
+        changed.update(line[3:] for line in st.stdout.split("\0") if line)
         if base_ref:
             df = subprocess.run(
                 ["git", "-C", str(root), "diff", "--name-only", "-z", "--no-renames", "--end-of-options", base_ref, "--"],
@@ -955,22 +1016,25 @@ def _git_changed_files(root: Path, *, base_ref: str | None = None) -> list[str]:
     return sorted(changed)
 
 
-def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[list[str], list[str]]:
-    """Map git-changed files through repo_graph reverse-deps (+ filename refs) to impacted tests."""
-    changed = _git_changed_files(root, base_ref=base_ref)
+def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[list[str], list[str], list[str]]:
+    """Return (changed files, tests that depend on them, changed code no test maps to)."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import prism_diff  # type: ignore[import-not-found]
+    import repo_graph  # type: ignore[import-not-found]
+
+    changed = _git_changed_files(root, base_ref=base_ref or prism_diff.default_base(root))
+    unmapped: list[str] = []
     if not changed:
-        return [], []
+        return [], [], []
 
     def is_test(rel: str) -> bool:
         name = Path(rel).name
         return rel.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")) and name != "bb_test.py"
 
-    script_dir = str(Path(__file__).resolve().parent)
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
-    import repo_graph  # type: ignore[import-not-found]
-
-    graph = repo_graph.RepoGraph(root=root, use_cache=True)
+    ghosts = [c for c in changed if prism_diff._is_source(c) and not (root / c).is_file()]
+    graph = repo_graph.RepoGraph(root=root, use_cache=True, ghosts=ghosts)
     graph.build()
 
     impacted: set[str] = set()
@@ -981,24 +1045,18 @@ def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[l
         if is_test(ch) and (root / ch).is_file():
             impacted.add(ch)
             continue
-        # 2-hop reverse-dependency BFS across AST/multilang edges + couplings.json
+        # Full reverse-dependency walk across AST/multilang edges + couplings.json
         frontier = {ch}
         seen = {ch}
         found_for_ch: set[str] = set()
-        for _ in range(2):
+        while frontier:
             nxt: set[str] = set()
             for node in frontier:
-                for caller in graph.imported_by.get(node, ()):
-                    if caller not in seen:
-                        seen.add(caller)
-                        nxt.add(caller)
-                for edge in graph.couplings:
-                    if edge["source"] == node and edge["target"] not in seen:
-                        seen.add(edge["target"])
-                        nxt.add(edge["target"])
-                    elif edge["target"] == node and edge["source"] not in seen:
-                        seen.add(edge["source"])
-                        nxt.add(edge["source"])
+                nxt.update(graph.imported_by.get(node, ()))
+                nxt.update(e["target"] for e in graph.couplings if e["source"] == node)
+                nxt.update(e["source"] for e in graph.couplings if e["target"] == node)
+            nxt -= seen
+            seen |= nxt
             for cand in nxt:
                 if is_test(cand) and (root / cand).is_file():
                     found_for_ch.add(cand)
@@ -1021,12 +1079,16 @@ def _select_changed_tests(root: Path, *, base_ref: str | None = None) -> tuple[l
                 if any(n in body for n in needles):
                     found_for_ch.add(tf)
         impacted.update(found_for_ch)
+        if not found_for_ch and not prism_diff.is_doc(ch):
+            unmapped.append(ch)
 
-    return changed, sorted(impacted)
+    return changed, sorted(impacted), unmapped
 
 
-def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
-    fail_path = root.resolve() / ".blackbox" / "latest_fail.json"
+def show_failure_slice(root: Path, query: str, max_lines: int, run_id: str | None = None) -> int:
+    blackbox_dir = root.resolve() / ".blackbox"
+    latest = blackbox_dir / "latest_fail.json"
+    fail_path = blackbox_dir / "runs" / f"{Path(run_id).name}.json" if run_id else latest
     if not fail_path.is_file():
         print(f"No failure log found at {fail_path.as_posix()}", file=sys.stderr)
         return 1
@@ -1064,10 +1126,12 @@ def show_failure_slice(root: Path, query: str, max_lines: int) -> int:
     kind = str(data.get("kind", "test") or "test")
     # Mark recalled_since_fail = True so Strike-2 auto-slice suppresses on the next run.
     data["recalled_since_fail"] = True
-    try:
-        fail_path.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
-    except Exception:
-        pass
+    current = _read_previous_fail(latest)
+    if current and current.get("ts") == data.get("ts"):
+        try:
+            latest.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
+        except OSError as exc:
+            print(f"Could not update {latest.as_posix()}: {exc}", file=sys.stderr)
 
     limit = max(1, int(max_lines))
     if kind == "diff" and not match.get("line"):
@@ -1138,7 +1202,6 @@ def run_blackbox(
     prev_fail = _read_previous_fail(fail_path)
 
     env = os.environ.copy()
-    env.setdefault("PYTHONIOENCODING", "utf-8")
     env["PRISM_BB_ACTIVE"] = "1"
 
     t0 = time.monotonic()
@@ -1148,15 +1211,18 @@ def run_blackbox(
         shell=use_shell,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         env=env,
     )
     elapsed = time.monotonic() - t0
     now_ts = time.time()
-    raw_output = proc.stdout or ""
+    raw_output = _decode(proc.stdout or b"")
     exit_code = int(proc.returncode)
+    counts = _footer_counts(raw_output) if resolved_kind in ("test", "cmd") else {}
+    if exit_code == 0 and (counts.get("failed") or counts.get("error")):
+        exit_code = 1  # the command swallowed the runner's exit code; its footer still says it failed
+    unverified = _why_unverified(resolved_kind, cmd, counts) if exit_code == 0 else ""
+    if resolved_kind == "gate" and exit_code == EXIT_UNVERIFIED:
+        unverified = raw_output.strip().removeprefix("UNVERIFIED [").split("\n")[0].rsplit(" | ", 1)[0]
 
     cmd_display = cmd if isinstance(cmd, str) else " ".join(cmd)
     raw_log = (
@@ -1272,7 +1338,18 @@ def run_blackbox(
         "failed_count": parsed["failed_count"],
         "failures": parsed["failures"],
     }
-    fail_path.write_text(json.dumps(fail_payload, indent=2), encoding="utf-8", newline="\n")
+    if unverified:
+        fail_payload.update(exit_code=EXIT_UNVERIFIED, summary=unverified, failed_count=0, failures=[], first_fail_id="")
+    run_id = _save_run(blackbox_dir, fail_payload)
+
+    if unverified:
+        out_line = f"UNVERIFIED [{unverified} | {elapsed:.2f}s]"
+        print(out_line)
+        _log_metric(
+            root, tool="bb_test", target=cmd_target, raw_bytes=raw_bytes,
+            emitted_bytes=len((out_line + "\n").encode("utf-8")), exit_code=None, elapsed_ms=elapsed_ms, kind=resolved_kind,
+        )
+        return EXIT_UNVERIFIED
 
     if exit_code == 0:
         if resolved_kind == "test":
@@ -1307,7 +1384,7 @@ def run_blackbox(
     out_lines = [
         header,
         f"First fail: {test_id} -> {err} (@ {loc})",
-        f"Slice: python scripts/bb_test.py --show 1 --max-lines {rec_lines}",
+        f"Slice: python scripts/bb_test.py --show 1 --max-lines {rec_lines} --run {run_id}",
     ]
 
     strike2_meta: dict[str, Any] | None = None
@@ -1351,6 +1428,7 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
         "profile": None,
         "diff_cap": None,
         "show": None,
+        "run": None,
         "max_lines": DEFAULT_MAX_LINES,
         "changed": False,
         "changed_base": None,
@@ -1448,6 +1526,12 @@ def _parse_cli(argv: list[str]) -> dict[str, Any]:
             opts["show"] = tok.split("=", 1)[1]
             i += 1
             continue
+        if tok == "--run":
+            if i + 1 >= len(argv):
+                raise ValueError("--run requires a run id")
+            opts["run"] = argv[i + 1]
+            i += 2
+            continue
         if tok == "--max-lines":
             if i + 1 >= len(argv):
                 raise ValueError("--max-lines requires an integer")
@@ -1470,7 +1554,7 @@ def _usage() -> str:
         f'  python scripts/bb_test.py [--root <dir>] [--kind {kinds}] [--profile <name>] '
         '[--cmd "<command>"] [--diff-cap <bytes>] [extra_args...]\n'
         '  python scripts/bb_test.py [--root <dir>] --changed [--changed-base <ref>] [pytest_args...]\n'
-        '  python scripts/bb_test.py [--root <dir>] --show "<index_or_substring>" [--max-lines 40]\n'
+        '  python scripts/bb_test.py [--root <dir>] --show "<index_or_substring>" [--max-lines 40] [--run <id>]\n'
     )
 
 
@@ -1497,13 +1581,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if opts["show"] is not None:
-        return show_failure_slice(opts["root"], opts["show"], opts["max_lines"])
+        return show_failure_slice(opts["root"], opts["show"], opts["max_lines"], opts["run"])
 
     extra_args = list(opts["extra_args"])
     if opts["changed"]:
         t_ch = time.monotonic()
         try:
-            changed_files, impacted_tests = _select_changed_tests(
+            changed_files, impacted_tests, unmapped = _select_changed_tests(
                 opts["root"].resolve(), base_ref=opts["changed_base"]
             )
         except ValueError as exc:
@@ -1511,16 +1595,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if not impacted_tests:
             el = time.monotonic() - t_ch
-            code_exts = frozenset({".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".json", ".html", ".css", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp"})
-            code_changed = [f for f in changed_files if Path(f).suffix.lower() in code_exts]
-            if code_changed:
-                print(
-                    f"WARN [changed | 0 Python tests mapped ({len(code_changed)} code/schema file(s) changed) "
-                    f"— run project gate | {el:.2f}s]"
-                )
-            else:
-                print(f"PASS [changed | 0 impacted tests ({len(changed_files)} changed) | {el:.2f}s]")
+            if unmapped or not changed_files:
+                why = f"no test maps to {', '.join(unmapped[:3])}" if unmapped else "nothing changed"
+                print(f"UNVERIFIED [changed | {why}; run the full suite | {el:.2f}s]")
+                return EXIT_UNVERIFIED
+            print(f"PASS [changed | docs only ({len(changed_files)} changed) | {el:.2f}s]")
             return 0
+        if unmapped:
+            print(f"WARN: no test maps to {len(unmapped)} changed file(s): {', '.join(unmapped[:3])}")
         # A shell chain cannot safely accept arbitrary file names. Keep it as
         # the separate full gate and use argv for the changed-only pytest run.
         cfg = _load_config(opts["root"].resolve())

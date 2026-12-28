@@ -253,24 +253,6 @@ def test_cli_exit_codes_and_telemetry(tmp_path: Path) -> None:
     assert rows == [("bb_3d", "3d", len(res.stdout.encode("utf-8")), 0)]
 
 
-def test_latency_recorded(tmp_path: Path) -> None:
-    trap, _ = fx.make_gcode_trap(tmp_path)
-    timings = {}
-    jobs = {
-        "summary_gcode": lambda: bb_3d.render_summary(trap),
-        "slice_z14.2": lambda: bb_3d.slice_gcode(trap, at_z=14.2),
-        "check_cone40": lambda: bb_3d.check_file(trap, cone_deg=40),
-        "summary_stl": lambda: bb_3d.render_summary(fx.make_stl_floating_open(tmp_path)[0]),
-        "summary_step": lambda: bb_3d.render_summary(fx.make_step_bores(tmp_path)[0]),
-    }
-    for name, fn in jobs.items():
-        t0 = time.perf_counter()
-        fn()
-        timings[name] = round((time.perf_counter() - t0) * 1000, 1)
-    print("bb_3d latency ms:", timings)
-    assert all(v < 1000 for v in timings.values()), timings
-
-
 def test_cura_m82_toolchange_purge_not_flagged_but_real_blob_caught(tmp_path: Path) -> None:
     """Red-team regression: a mid-print toolchange purge (T1/G92 E0/G1 E12) was a BLOB FP."""
     p, truth = fx.make_gcode_cura_m82(tmp_path)

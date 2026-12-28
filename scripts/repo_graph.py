@@ -609,8 +609,9 @@ def _parse_with_regex_fallback(
 class RepoGraph:
     """In-memory AST + dark-matter coupling graph for a repository."""
 
-    def __init__(self, root: Path, use_cache: bool = True) -> None:
+    def __init__(self, root: Path, use_cache: bool = True, ghosts: list[str] | None = None) -> None:
         self.root = root.resolve()
+        self.ghosts = ghosts or []  # deleted files kept as nodes so their old callers stay visible
         self.use_cache = use_cache
         self.cache_path = self.root / ".blackbox" / "graph_cache.json"
         self.files: dict[str, dict[str, Any]] = {}
@@ -672,6 +673,9 @@ class RepoGraph:
 
         if self.use_cache and cache_dirty:
             self._save_cache()
+
+        for rel in self.ghosts:
+            self.files.setdefault(rel, {"parse_mode": "ghost", "syntax_error": None, "symbols": [], "base_classes": []})
 
         self._build_edges()
         self._load_couplings()
@@ -878,7 +882,9 @@ class RepoGraph:
             for mod in _module_names_for_file(rel_posix):
                 self.module_to_file.setdefault(mod, rel_posix)
             if rel_posix.endswith(".py") and Path(rel_posix).name not in ("__init__.py", "conftest.py"):
-                stem_map[Path(rel_posix).stem].append(rel_posix)
+                stem = Path(rel_posix).stem
+                if self.files[rel_posix].get("parse_mode") != "ghost" or stem not in stem_map:
+                    stem_map[stem].append(rel_posix)
         self._unique_stems = {s: ps[0] for s, ps in stem_map.items() if len(ps) == 1}
 
         for rel_posix, entry in self.files.items():

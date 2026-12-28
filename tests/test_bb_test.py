@@ -121,7 +121,7 @@ def test_fail_outputs_at_most_three_lines_and_show_truncates(tmp_path: Path) -> 
     assert lines[1].startswith("First fail: ")
     assert "test_unit_contract" in lines[1]
     assert "(@ " in lines[1]
-    assert lines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+    assert lines[2].startswith("Slice: python scripts/bb_test.py --show 1 --max-lines 40 --run ")
 
     fail_json = json.loads((tmp_path / ".blackbox" / "latest_fail.json").read_text(encoding="utf-8"))
     assert [f["index"] for f in fail_json["failures"]] == [1, 2]
@@ -258,7 +258,7 @@ def test_custom_cmd_pass_and_fail(tmp_path: Path) -> None:
     assert len(lines) <= 3
     assert lines[0].startswith("NO PASS [cmd |")
     assert "boom" in lines[1]
-    assert lines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+    assert lines[2].startswith("Slice: python scripts/bb_test.py --show 1 --max-lines 40 --run ")
 
     # --cmd without --kind defaults to kind='cmd' in SQLite
     rows = _query_events(tmp_path)
@@ -324,7 +324,7 @@ def test_lint_typecheck_diagnostics_ansi_windows_paths_and_profiles(tmp_path: Pa
     assert llines[0].startswith("NO PASS [lint | 2 failed |")
     assert "scripts/alpha.py:12:5" in llines[1]
     assert "\x1b[" not in p_lint_fail.stdout
-    assert llines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+    assert llines[2].startswith("Slice: python scripts/bb_test.py --show 1 --max-lines 40 --run ")
 
     # Recall #2 (Windows drive letter + file(line,col)) via --show 2
     p_lint_s2 = _run_bb(tmp_path, "--show", "2", "--max-lines", "20")
@@ -543,7 +543,7 @@ def test_kind_3d_builtin_default_pass_fail_recall_and_missing_script(tmp_path: P
     assert bad_lines[0].startswith("NO PASS [3d | 3 failed |")
     assert bad_lines[1].startswith("First fail: parts/bracket.gcode:4120 -> [BLOB] 14 retractions")
     assert bad_lines[1].endswith("(@ parts/bracket.gcode:4120)")
-    assert bad_lines[2] == "Slice: python scripts/bb_test.py --show 1 --max-lines 40"
+    assert bad_lines[2].startswith("Slice: python scripts/bb_test.py --show 1 --max-lines 40 --run ")
 
     p_show = _run_bb(tmp_path, "--show", "1")
     assert p_show.returncode == 0, p_show.stderr
@@ -699,7 +699,7 @@ def test_adaptive_slice_hint_bumps_cap_only_on_deep_tracebacks(tmp_path: Path) -
     assert proc.returncode == 1
     lines = proc.stdout.strip().splitlines()
     assert len(lines) == 3
-    m = re.search(r"--show 1 --max-lines (\d+)$", lines[2])
+    m = re.search(r"--show 1 --max-lines (\d+) --run \S+$", lines[2])
     assert m is not None, lines[2]
     suggested = int(m.group(1))
     assert 40 < suggested <= 80, lines[2]
@@ -741,8 +741,8 @@ def test_changed_blast_radius_selects_only_impacted_tests(tmp_path: Path) -> Non
 
     # Clean tree -> 0 impacted tests no-op
     clean = _run_bb(tmp_path, "--changed")
-    assert clean.returncode == 0
-    assert clean.stdout.strip().startswith("PASS [changed | 0 impacted tests (0 changed)")
+    assert clean.returncode == 3
+    assert clean.stdout.strip().startswith("UNVERIFIED [changed | nothing changed")
 
     # Touch pkg/alpha.py -> runs ONLY tests/test_alpha.py (1 passed, skips beta & widget)
     (tmp_path / "pkg" / "alpha.py").write_text("def val():\n    return 1  # edited\n", encoding="utf-8")
@@ -806,7 +806,7 @@ def test_changed_flat_scripts_selects_both_sys_path_importer_and_subprocess_test
         import bb_test  # type: ignore[import-not-found]
     finally:
         sys.path.pop(0)
-    changed, selected = bb_test._select_changed_tests(tmp_path)
+    changed, selected, _ = bb_test._select_changed_tests(tmp_path)
     assert changed == ["scripts/tool_b.py"]
     assert selected == ["tests/test_tool_a.py", "tests/test_tool_b.py"]
 
