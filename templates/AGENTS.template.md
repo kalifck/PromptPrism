@@ -46,9 +46,11 @@
 
 ## 5. PromptPrism v3 workflow
 
-**SOLO by default.** Use zero helpers on Tier 0 (`FAST_PATH`). Plan, inspect, edit, test and review inline. Only an explicit user request (`[DUO]`, `[WATCHDOG]`, `[PRISM-LOOP]`) or workspace `loop_policy: auto_gated` invokes structurally read-only `arch-watchdog` (Tier 1/2) or single-pass proof-gated `diff-falsifier` (Tier 2 post-gate). No inherited thread, nested delegation, or automatic ping-pong loops. A no-agent request always wins.
+**Fix the cause everywhere, not only where it was reported.** The place someone names is an example, unless they limit the scope.
 
-- Ground once in this file, relevant founder preferences and the active baton. Preserve `@HITL_OVERRIDE`. Reuse verified facts until the file changes. Use `python scripts/repo_graph.py --context file::symbol`, `--slice file::start-end`, or `--skeleton file`. Avoid dumping whole files and logs.
-- `[SNIPER]` uses DIRECT_SURGERY on the owning symbol. `[COOK]` handles sequential changes. Lock shared signatures first (`WAVE0_ADD_ORACLE_THEN_EDIT` adds a regression check first). `[REDTEAM]` challenges the premise inline before editing; `[WATCHDOG]` / `[PRISM-LOOP]` runs the deterministic Stage-0 packet (`prism_packet.py --packet`) before edits.
-- Check defaults, import order, wire keys, units and side effects. Verify with `python scripts/prism_gate.py --check --analyzers`, `python scripts/bb_test.py --changed`, the project gate and `--verify-couplings` for contract edits. Inspect one failure via `--show 1 --max-lines 24`. Hand off visual checks unless requested.
-- Run `/baton` before `/compact`. Retain the goal, decisions, failed approaches, changed symbols and next check. Never copy raw transcripts.
+1. **Before editing**, say the cause in one sentence. Search the whole project for the code that causes it (the call or pattern, not the name of the reported feature).
+2. **Fix every place with the same problem** in the same change. If one should stay as it is, or fixing it is risky, name it in your answer.
+3. **Before finishing**, run `python scripts/bb_test.py --changed` and `python scripts/prism_gate.py --check`. PASS covers only what you changed. Open every `SAME_CODE` line: it is untouched code that matches what you replaced.
+
+- SOLO by default (Tier 0): no helpers. Only an explicit user request (`[DUO]`, `[WATCHDOG]`, `[PRISM-LOOP]`) or workspace `loop_policy: auto_gated` starts read-only `arch-watchdog` or `diff-falsifier`. A no-agent request always wins.
+- Preserve `@HITL_OVERRIDE`. Run `/baton` before `/compact`. Leave visual checks to people unless requested.

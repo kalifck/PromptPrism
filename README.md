@@ -42,6 +42,7 @@ agent edits code ──► prism_gate.py   Did the change break callers, drop te
 | Tag | Example |
 |---|---|
 | `[BROKEN_CALLER]` | A file still imports something the change removed. |
+| `[WARN:SAME_CODE]` | An untouched file still has code the change replaced: maybe the same bug, left behind. A warning, so the result stays PASS. |
 | `[TEST_REMOVED]`, `[TEST_WEAKEN]` | A test was deleted, skipped, hidden from pytest, or can no longer fail. |
 | `[LAZY_FALLBACK]` | `except Exception: pass`, or a stub left behind. |
 | `[LOCAL_IMPORT]`, `[SYNTAX]` | An import that does not exist in this project, or code that does not parse. |
